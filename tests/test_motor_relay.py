@@ -19,6 +19,7 @@ MAX_PWM=255
 SOFT_START_PWM_RATE=15.0
 TAKEOVER_RATIO=0.80
 STARTUP_TIMEOUT=20.0
+ARM_TIMEOUT=10.0  # max energized idle time before start
 TAKEOVER_SAMPLES=3
 OVERSPEED_RATIO=1.15
 PWM_RISE_PER_SECOND=30.0
@@ -88,12 +89,12 @@ def main():
     count=None; last_rx=None; baseline=0; start=0.; pwm=0; last_send=0.; buf=bytearray(); reason='quit'
     rpm_history=deque(maxlen=FILTER_SAMPLES); raw_rpm=filtered_rpm=0.0
     pid=PID(); p_term=i_term=d_term=0.0; phase="IDLE"; startup_output=0.0; ready_samples=0; takeover_time=None
-    last_status=0.; last_plot=0.; fig=None; last_motion=0.; previous_clicks=0; verified_motion=False
+    armed_at=None; last_status=0.; last_plot=0.; fig=None; last_motion=0.; previous_clicks=0; verified_motion=False
     def send(value):
         ser.write(f'M {value} 1\n'.encode('ascii'))
     def stop():
-        nonlocal active, armed, pwm
-        active=False; armed=False; pwm=0; pid.reset()
+        nonlocal active, armed, pwm, phase, armed_at
+        active=False; armed=False; pwm=0; pid.reset(); phase="STOPPED"; armed_at=None
         if gpio_ready: GPIO.output(PIN_RELAY,RELAY_OPEN)
         if ser is not None:
             try: ser.write(b'STOP\n')
@@ -122,45 +123,56 @@ def main():
         ser=serial.Serial(port,BAUD,timeout=0.02,write_timeout=0.2,exclusive=True)
         time.sleep(2); ser.reset_input_buffer(); ser.write(b'STOP\n')
         tty.setcbreak(fd)
-        print('Lift wheel; verify relay polarity. Soft-start RPM test; verify sensor manually with motor supply isolated. r=arm, 1=start, s/o=stop and cut power, q=quit.\r')
+        print('Lift wheel; verify relay polarity. Soft-start RPM test; verify sensor manually with motor supply isolated. r=arm and close relay, 1=start, s/o=stop and cut power, q=quit.\r')
         while True:
             now=time.monotonic()
+            if armed and not active:
+                if now-armed_at>=ARM_TIMEOUT: reason='armed idle timeout'; break
+                if last_rx is None or now-last_rx>STALE_SECONDS: reason='stale telemetry while armed'; break
             if select.select([fd],[],[],0.01)[0]:
                 ch=sys.stdin.read(1).lower()
                 if ch=='q': reason='quit'; break
                 if ch in ('s','o'): reason='manual stop'; stop(); break
-                if ch=='r' and not started:
-                    if last_rx is None or now-last_rx>STALE_SECONDS: print('\r\nCannot arm: no fresh C telemetry.')
-                    else: armed=True; print('\r\nArmed (relay remains open until start).')
+                if ch=='r' and not started and not armed:
+                    if last_rx is None or now-last_rx>STALE_SECONDS:
+                        print('\r\nCannot arm: no fresh C telemetry.')
+                    elif not verified_motion or filtered_rpm>0:
+                        print('\r\nVerify sensor with power isolated, then wait for wheel to stop.')
+                    else:
+                        send(0)
+                        GPIO.output(PIN_RELAY,RELAY_CLOSED)
+                        armed=True; armed_at=time.monotonic(); phase="ARMED"
+                        print('\r\nArmed: relay commanded CLOSED, PWM=0. Press 1 within 10 s.')
                 if ch=='1' and not started:
                     if not armed: print('\r\nPress r first.')
                     elif last_rx is None or now-last_rx>STALE_SECONDS: print('\r\nCannot start: no fresh C telemetry.')
+                    elif now-armed_at>=ARM_TIMEOUT: reason='armed idle timeout'; break
                     elif not verified_motion: print('\r\nRotate wheel manually with motor power isolated first to verify clicks.')
                     elif filtered_rpm>0: print("\r\nWait for wheel to stop before starting.")
                     else:
                         baseline=count; start=time.monotonic(); started=active=True; last_motion=start; previous_clicks=0
                         rpm_history.clear(); raw_rpm=filtered_rpm=0.0; pid.reset(); phase="SOFT_START"; startup_output=0.0; ready_samples=0; takeover_time=None
-                        send(0); GPIO.output(PIN_RELAY,RELAY_CLOSED); last_send=start
+                        send(0); last_send=start
                         print('\r\nTest started.')
             now=time.monotonic()
-            if active and (last_rx is None or now-last_rx>STALE_SECONDS): reason='stale telemetry'; break
+            if (active or armed) and (last_rx is None or now-last_rx>STALE_SECONDS): reason='stale telemetry'; break
             if active and now-start>=TEST_SECONDS: reason='recording complete'; break
             data=ser.read(min(4096,ser.in_waiting or 1)); buf.extend(data)
-            if active and time.monotonic()-last_rx>STALE_SECONDS: reason='stale telemetry'; break
+            if (active or armed) and time.monotonic()-last_rx>STALE_SECONDS: reason='stale telemetry'; break
             if len(buf)>8192: raise RuntimeError('Serial buffer overflow')
             while b'\n' in buf:
                 raw,_,rest=buf.partition(b'\n'); buf=bytearray(rest); line=raw.decode('ascii',errors='replace').strip(); parts=line.split()
                 if len(parts)!=2 or parts[0]!='C':
                     if line.startswith('FAULT'): raise RuntimeError(line)
                     if line.startswith('READY'):
-                        if started: raise RuntimeError('Arduino restarted during test')
+                        if started or armed: raise RuntimeError('Arduino restarted while armed or running')
                         verified_motion=False; armed=False; count=None; last_rx=None; rpm_history.clear()
                     continue
                 try: new=int(parts[1])
                 except ValueError: continue
                 if not 0<=new<=0xffffffff: continue
                 if count is not None and new<count:
-                    if started: raise RuntimeError('Counter reset or rollover during test')
+                    if started or armed: raise RuntimeError('Counter reset or rollover while armed or running')
                     armed=False; verified_motion=False
                 if not started and count is not None and new>count: verified_motion=True
                 if count is not None and new>=count:
@@ -170,6 +182,9 @@ def main():
                 else:
                     rpm_history.clear(); raw_rpm=filtered_rpm=0.0
                 count=new; last_rx=time.monotonic()
+                if armed and not active:
+                    if raw_rpm>0: raise RuntimeError('Unexpected wheel motion while armed')
+                    send(0)
                 if active and last_rx-start>=TEST_SECONDS:
                     reason='recording complete'; stop(); break
                 if active:
@@ -203,7 +218,7 @@ def main():
                     clicks=count-baseline
                     rows.append((last_rx-start,clicks,raw_rpm,filtered_rpm,0.0,-filtered_rpm,0,0,0.0,0.0,0.0,"STOPPED"))
             now=time.monotonic()
-            if active and (last_rx is None or now-last_rx>STALE_SECONDS): reason='stale telemetry'; break
+            if (active or armed) and (last_rx is None or now-last_rx>STALE_SECONDS): reason='stale telemetry'; break
             if active and pwm>0 and now-last_motion>=1.0: reason='no sensor motion'; break
             if active and now-start>=TEST_SECONDS:
                 reason='recording complete'; break
