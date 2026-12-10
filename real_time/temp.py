@@ -398,19 +398,25 @@ class ArduinoLink:
         return self.set_motor(0, 1)
 
     def _read_worker(self):
+        pending = bytearray()
         while self.running:
             if not self.connected or self.ser is None:
                 time.sleep(0.05)
                 continue
 
             try:
-                raw = self.ser.readline()
+                raw = self.ser.read(min(4096, self.ser.in_waiting or 1))
                 if not raw:
                     continue
-
-                line = raw.decode("ascii", errors="ignore").strip()
-                if line:
-                    self._handle_line(line)
+                pending.extend(raw)
+                while b"\n" in pending:
+                    packet, _, rest = pending.partition(b"\n")
+                    pending = bytearray(rest)
+                    line = packet.decode("ascii", errors="replace").strip()
+                    if line:
+                        self._handle_line(line)
+                if len(pending) > 4096:
+                    raise RuntimeError("Serial framing error: no newline")
 
             except Exception as e:
                 print(f"[ARDUINO] Read failed: {e}", flush=True)
@@ -517,7 +523,9 @@ def stop_drive_motor():
 def tick_rpm_controller():
     global _rpm_pwm_actual, _rpm_prev_enc_t, _rpm_phase, _rpm_output, _rpm_i, _rpm_p, _rpm_ready, _rpm_last_step
     if _rpm_target<=0: return
-    if not telemetry_ok() or manual_override: raise RuntimeError("Invalid feedback or pedal during propulsion")
+    issue = telemetry_problem()
+    if issue: raise RuntimeError(issue)
+    if manual_override: raise RuntimeError("Pedal pressed during propulsion")
     sample=_raw_ir; now=time.perf_counter()
     if now-_rpm_started<BRAKE_RELEASE_SETTLE_S: return
     if sample[0]<=_rpm_prev_enc_t: return  # no nonzero keepalive without fresh data
@@ -1324,11 +1332,22 @@ MAX_TEST_KMH = 20  # change to 30 ONLY after verifying ratings, guards and cutof
 STABLE_TOLERANCE = 0.05  # actual measured speed; no target substitution
 
 
+def telemetry_problem(sample=None):
+    r = _raw_ir if sample is None else sample
+    if _arduino_fault: return str(_arduino_fault)
+    if not _arduino.connected: return "Arduino serial disconnected"
+    if r is None: return "No complete Arduino T telemetry"
+    age = time.perf_counter() - r[0]
+    if not 0 <= age <= STALE_S:
+        return f"Stale Arduino telemetry: {age:.3f}s (limit {STALE_S}s)"
+    if not r[6]: return f"Pedal invalid: ADC={pedal_adc}; check A0 wiring"
+    if not 0 <= r[2] <= MAX_TEST_KMH/3.6*1.25:
+        return f"Wheel speed outside limit: {r[2]*3.6:.2f} km/h"
+    return None
+
+
 def telemetry_ok():
-    r=_raw_ir
-    return bool(_arduino.connected and not _arduino_fault and r and r[6] and
-                0<=time.perf_counter()-r[0]<=STALE_S and
-                0<=r[2]<=MAX_TEST_KMH/3.6*1.25)
+    return telemetry_problem() is None
 
 
 def export_trial_plots(folder):
@@ -1428,7 +1447,8 @@ def main():
             if _rec.error: raise RuntimeError("Research logging failed: "+_rec.error)
             refresh_manual_override_from_telemetry()
             ir = _raw_ir
-            fresh = telemetry_ok()
+            telemetry_issue = telemetry_problem(ir)
+            fresh = telemetry_issue is None
             speed = abs(ir[7]*WHEEL_CIRCUMFERENCE_M/60) if ir and fresh else float("nan")
             target = presets[idx]/3.6
             manual_speed_mps = target
@@ -1463,7 +1483,7 @@ def main():
                 elif key in (8,127): reference = reference[:-1]
             with _vis.lock:
                 frame, live, vision_age = _vis.frame, _vis.distance, now-_vis.updated
-            if active and not fresh: abort(_arduino_fault or "Telemetry lost/invalid; check pedal calibration")
+            if active and not fresh: abort(telemetry_issue or "Telemetry unavailable")
             if active and state in ("SPINUP","READY","PEDAL_RUN") and now-_rpm_started>SPINUP_LIMIT_S:
                 abort("Speed stabilization timeout")
             # Manual pedal in IDLE may exercise servo with drive power cut.
@@ -1481,7 +1501,7 @@ def main():
                 if action == "abort": abort("Operator stop"); continue
                 if action in ("reset","mode"):
                     if active: abort("Operator reset"); continue
-                    if not stopped or manual_override: message="Wait for fresh stationary wheel"; continue
+                    if not stopped or manual_override: message=telemetry_issue or ("Release pedal" if manual_override else "Wait for stationary wheel"); continue
                     stop_drive_motor(); set_relay_output(True)
                     set_servo_deg(SERVO_AEB_RELEASE_DEG); set_warning_output(False)
                     if action == "mode": mode = {"AEB":"BRAKE","BRAKE":"PEDAL","PEDAL":"AEB"}[mode]
@@ -1492,7 +1512,7 @@ def main():
                     if action == "speed": idx=(idx+1)%len(presets); target=presets[idx]/3.6
                     elif action == "strength" and mode=="BRAKE": strength="EMERGENCY" if strength=="PARTIAL" else "PARTIAL"
                     elif action == "start":
-                        if not stopped or manual_override: message="Cannot arm: wait for stationary wheel, fresh telemetry and released pedal"; continue
+                        if not stopped or manual_override: message=telemetry_issue or ("Release pedal" if manual_override else "Wait for stationary wheel"); continue
                         if mode=="AEB": state="INIT"; reference=""; message="Type reference distance (m), START to confirm"
                         else: state="SPINUP"
                         if state=="SPINUP":
@@ -1571,7 +1591,7 @@ def main():
                 except RuntimeError as exc: abort(str(exc))
                 last_control=now
             if state!=last_state: event("STATE",state); last_state=state
-            record("control", mode=mode,state=state,target_mps=target,ir_speed_mps=speed if fresh else None,raw_wheel_speed_mps=ir[2] if fresh else None,ir_pulses=ir[3] if ir else None,wheel_rpm=_enc_rpm_smoothed,controller_phase=_rpm_phase,pwm_last_sent=_arduino.last_pwm,servo_us=_last_servo_pulse_us,relay_cut_command=_relay_command,camera_distance_m=live,vision_age_s=vision_age,virtual_distance_m=remaining,ttc_s=ttc if math.isfinite(ttc) else None,pedal_percent=pedal_percent,pedal_pressed=manual_override,pedal_valid=_pedal_valid,telemetry_valid=fresh,stable=stable,collision=collision)
+            record("control", mode=mode,state=state,target_mps=target,ir_speed_mps=speed if fresh else None,raw_wheel_speed_mps=ir[2] if fresh else None,ir_pulses=ir[3] if ir else None,wheel_rpm=_enc_rpm_smoothed,controller_phase=_rpm_phase,pwm_last_sent=_arduino.last_pwm,servo_us=_last_servo_pulse_us,relay_cut_command=_relay_command,camera_distance_m=live,vision_age_s=vision_age,virtual_distance_m=remaining,ttc_s=ttc if math.isfinite(ttc) else None,pedal_percent=pedal_percent,pedal_pressed=manual_override,pedal_valid=_pedal_valid,telemetry_valid=fresh,telemetry_issue=telemetry_issue or "",stable=stable,collision=collision)
             times.append(now-_rec.start); speeds.append(speed if fresh else 0.0)
             times=times[-1000:]; speeds=speeds[-1000:]
             _ds.update(state=state,heading=f"{mode} | {strength if mode=='BRAKE' else 'AUTO'} | {message}"[:75],current_speed=speed if fresh else 0,manual_speed_mps=target,virtual_distance=remaining,ttc=ttc,brake_on=state in ("PARTIAL","EMERGENCY","MANUAL","STOP","FAULT") or manual_override,warning_on=bool(_warning_command),brake_level=0 if _last_servo_pulse_us is None else min(1,max(0,(1600-_last_servo_pulse_us)/200)),manual_override=manual_override,pedal_percent=pedal_percent,time_log=times,speed_log=speeds,locked_initial_distance=initial,robot_z=initial-remaining if initial is not None and remaining is not None else 0)
@@ -1598,4 +1618,4 @@ def main():
         except Exception as exc: print("[PLOT] Failed:", exc, flush=True)
 
 if __name__ == "__main__":
-    main()s
+    main()
