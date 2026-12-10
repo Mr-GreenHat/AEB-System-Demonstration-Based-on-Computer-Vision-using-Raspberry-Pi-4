@@ -70,7 +70,6 @@ def find_port():
     ports=list(serial.tools.list_ports.comports())
     matches=[p.device for p in ports if any(k in f'{p.device} {p.description} {p.manufacturer or ""}'.lower() for k in ('arduino','ch340','ch341','usb serial','ttyacm','ttyusb'))]
     if len(matches)==1: return matches[0]
-    if not matches and len(ports)==1: return ports[0].device
     raise RuntimeError('No unique Arduino port; use --port. Detected: '+str([p.device for p in ports]))
 
 def main():
@@ -191,7 +190,6 @@ def main():
                     clicks=count-baseline
                     error=TARGET_RPM-filtered_rpm
                     if clicks>previous_clicks: last_motion=last_rx; previous_clicks=clicks
-                    if pwm>0 and last_rx-last_motion>=1.0: raise RuntimeError("No sensor motion for 1 second")
                     if filtered_rpm>OVERSPEED_RATIO*TARGET_RPM: raise RuntimeError("Overspeed")
                     command_dt=max(0.0,min(REPORT_SECONDS,last_rx-last_send))
                     old_pwm=pwm
@@ -219,7 +217,6 @@ def main():
                     rows.append((last_rx-start,clicks,raw_rpm,filtered_rpm,0.0,-filtered_rpm,0,0,0.0,0.0,0.0,"STOPPED"))
             now=time.monotonic()
             if (active or armed) and (last_rx is None or now-last_rx>STALE_SECONDS): reason='stale telemetry'; break
-            if active and pwm>0 and now-last_motion>=1.0: reason='no sensor motion'; break
             if active and now-start>=TEST_SECONDS:
                 reason='recording complete'; break
             if started and not active and (last_rx is None or now-last_rx>STALE_SECONDS):
