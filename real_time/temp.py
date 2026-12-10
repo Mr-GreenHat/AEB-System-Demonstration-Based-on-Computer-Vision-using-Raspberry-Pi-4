@@ -1394,8 +1394,6 @@ def main():
     last_state = None
     pressed_at = [None]*3
     last_ir_seen = None
-    first_pulses = None
-    sensor_verified = False
     last_zero_pulses = None
     last_control = 0.0
     vision = None
@@ -1436,8 +1434,6 @@ def main():
             manual_speed_mps = target
             if ir and ir[0] != last_ir_seen:
                 last_ir_seen = ir[0]
-                if first_pulses is None: first_pulses=ir[3]
-                if not active and ir[3]>first_pulses: sensor_verified=True
                 if fresh and ir[2] <= 0.05 and ir[3] == last_zero_pulses:
                     if zero_since is None: zero_since = now
                 else: zero_since = None
@@ -1496,7 +1492,7 @@ def main():
                     if action == "speed": idx=(idx+1)%len(presets); target=presets[idx]/3.6
                     elif action == "strength" and mode=="BRAKE": strength="EMERGENCY" if strength=="PARTIAL" else "PARTIAL"
                     elif action == "start":
-                        if not stopped or manual_override or not sensor_verified: message="Cannot arm: verify D2 by hand with drive supply isolated; check A0 calibration"; continue
+                        if not stopped or manual_override: message="Cannot arm: wait for stationary wheel, fresh telemetry and released pedal"; continue
                         if mode=="AEB": state="INIT"; reference=""; message="Type reference distance (m), START to confirm"
                         else: state="SPINUP"
                         if state=="SPINUP":
@@ -1504,7 +1500,7 @@ def main():
                             record("trial_start", mode=mode, target_kmh=presets[idx], strength=strength if mode=="BRAKE" else "MANUAL", initial_m=None, reference_m=None, camera_m=None, source="preset_brake" if mode=="BRAKE" else "pedal")
                             event("START"); set_servo_deg(SERVO_AEB_RELEASE_DEG); set_drive_speed_mps(target); set_relay_output(False)
                 elif action == "start" and state == "INIT":
-                    if not stopped or manual_override or not sensor_verified: continue
+                    if not stopped or manual_override: message="Cannot start: wait for stationary wheel and released pedal"; continue
                     try: ref=float(reference) if reference else None
                     except ValueError: message="Invalid reference"; continue
                     if ref is not None and (not math.isfinite(ref) or ref<=0): message="Invalid reference"; continue
