@@ -216,9 +216,9 @@ _speed_preset_idx = len(SPEED_PRESETS_MPS) - 1
 
 SERVO_RELEASE_US        = 2000
 SERVO_FULL_US           = 1000
-SERVO_AEB_RELEASE_DEG   = 60    # rest / no-brake position (physical 0 of brake travel)
-SERVO_AEB_PARTIAL_DEG   = 70    # partial brake (PARTIAL state)
-SERVO_AEB_FULL_DEG      = 85    # full brake (EMERGENCY state)
+SERVO_AEB_RELEASE_DEG   = 40    # rest / no-brake position (physical 0 of brake travel)
+SERVO_AEB_PARTIAL_DEG   = 55    # partial brake (PARTIAL state)
+SERVO_AEB_FULL_DEG      = 60    # full brake (EMERGENCY state)
 PEDAL_FULL_PERCENT      = 100.0  # pedal % = full servo travel (recalibrated Arduino, pedal now reads 0–100%)
 
 # DS3230 servo (270° version) physical parameters for system latency calculation.
@@ -721,12 +721,12 @@ def set_brake_output(level: float):
     This does NOT control the MDD10 drive motor.
     """
     level = float(np.clip(level, 0.0, 1.0))
-    set_servo_position(level)
+    set_servo_deg(SERVO_AEB_RELEASE_DEG + level * (SERVO_AEB_FULL_DEG - SERVO_AEB_RELEASE_DEG))
 
 
 def set_servo_position(level: float):
     global _last_servo_pulse_us, _pending_latency_t, _latency_log
-    level = float(np.clip(level, 0.0, 1.0))
+    level = float(np.clip(level, SERVO_AEB_RELEASE_DEG / 100.0, SERVO_AEB_FULL_DEG / 100.0))
     pulse_us = int(SERVO_RELEASE_US + level * (SERVO_FULL_US - SERVO_RELEASE_US))
 
     prev_pulse = _last_servo_pulse_us
@@ -773,8 +773,8 @@ def set_servo_position(level: float):
 
 
 def set_servo_deg(deg: float):
-    """Normalized command coordinate: 60 release, 70 partial, 85 full; not measured physical angle."""
-    set_servo_position(float(np.clip(deg, 0.0, 100.0)) / 100.0)
+    """Normalized command coordinate: 40 release, 55 partial, 60 full; not measured physical angle."""
+    set_servo_position(float(np.clip(deg, SERVO_AEB_RELEASE_DEG, SERVO_AEB_FULL_DEG)) / 100.0)
 
 
 # ============================================================
@@ -1356,7 +1356,7 @@ def export_trial_plots(folder):
         for v in (SAFE_TTC,FCW_TTC,PARTIAL_TTC): axes[2].axhline(v,ls="--",alpha=.4)
         axes[3].plot(t,values("pwm_last_sent")); axes[3].set_ylabel("PWM command")
         axes[4].plot(t,values("pedal_percent"),label="Pedal %")
-        axes[4].plot(t,(1400-values("servo_us"))/250*100,label="Brake command %"); axes[4].set_ylabel("Command (%)"); axes[4].legend()
+        axes[4].plot(t,np.clip((1600-values("servo_us"))/200*100, 0, 100),label="Brake command %"); axes[4].set_ylabel("Command (%)"); axes[4].legend()
         prior=None
         for j,r in enumerate(selected):
             st=r["state"]
@@ -1377,7 +1377,8 @@ def main():
     record("settings", kp=_RPM_KP, ki=_RPM_KI, kd=_RPM_KD, smooth_n=_RPM_SMOOTH_N, startup_pwm_per_s=SOFT_START_PWM_RATE, takeover_ratio=TAKEOVER_RATIO, pwm_rise_per_s=PWM_RISE_PER_SECOND, stable_tolerance=STABLE_TOLERANCE,
            wheel_circumference_m=WHEEL_CIRCUMFERENCE_M, ir_ppr=IR_PPR,
            safe_ttc=SAFE_TTC, fcw_ttc=FCW_TTC, partial_ttc=PARTIAL_TTC,
-           max_test_kmh=MAX_TEST_KMH, stable_hold_s=STABLE_HOLD_S, stop_hold_s=STOP_HOLD_S)
+           max_test_kmh=MAX_TEST_KMH, stable_hold_s=STABLE_HOLD_S, stop_hold_s=STOP_HOLD_S,
+           servo_release_deg=SERVO_AEB_RELEASE_DEG, servo_partial_deg=SERVO_AEB_PARTIAL_DEG, servo_full_deg=SERVO_AEB_FULL_DEG)
     mode, state, strength = "AEB", "IDLE", "PARTIAL"
     presets = [k for k in (10,20,30) if k <= MAX_TEST_KMH]
     idx = 0
@@ -1577,7 +1578,7 @@ def main():
             record("control", mode=mode,state=state,target_mps=target,ir_speed_mps=speed if fresh else None,raw_wheel_speed_mps=ir[2] if fresh else None,ir_pulses=ir[3] if ir else None,wheel_rpm=_enc_rpm_smoothed,controller_phase=_rpm_phase,pwm_last_sent=_arduino.last_pwm,servo_us=_last_servo_pulse_us,relay_cut_command=_relay_command,camera_distance_m=live,vision_age_s=vision_age,virtual_distance_m=remaining,ttc_s=ttc if math.isfinite(ttc) else None,pedal_percent=pedal_percent,pedal_pressed=manual_override,pedal_valid=_pedal_valid,telemetry_valid=fresh,stable=stable,collision=collision)
             times.append(now-_rec.start); speeds.append(speed if fresh else 0.0)
             times=times[-1000:]; speeds=speeds[-1000:]
-            _ds.update(state=state,heading=f"{mode} | {strength if mode=='BRAKE' else 'AUTO'} | {message}"[:75],current_speed=speed if fresh else 0,manual_speed_mps=target,virtual_distance=remaining,ttc=ttc,brake_on=state in ("PARTIAL","EMERGENCY","MANUAL","STOP","FAULT") or manual_override,warning_on=bool(_warning_command),brake_level=0 if _last_servo_pulse_us is None else min(1,max(0,(1400-_last_servo_pulse_us)/250)),manual_override=manual_override,pedal_percent=pedal_percent,time_log=times,speed_log=speeds,locked_initial_distance=initial,robot_z=initial-remaining if initial is not None and remaining is not None else 0)
+            _ds.update(state=state,heading=f"{mode} | {strength if mode=='BRAKE' else 'AUTO'} | {message}"[:75],current_speed=speed if fresh else 0,manual_speed_mps=target,virtual_distance=remaining,ttc=ttc,brake_on=state in ("PARTIAL","EMERGENCY","MANUAL","STOP","FAULT") or manual_override,warning_on=bool(_warning_command),brake_level=0 if _last_servo_pulse_us is None else min(1,max(0,(1600-_last_servo_pulse_us)/200)),manual_override=manual_override,pedal_percent=pedal_percent,time_log=times,speed_log=speeds,locked_initial_distance=initial,robot_z=initial-remaining if initial is not None and remaining is not None else 0)
             if frame is None: frame=np.zeros((480,640,3),np.uint8)
             frame=frame.copy()
             cv2.putText(frame,f"{mode} {state} | Trial {_trial} | {message}",(10,30),cv2.FONT_HERSHEY_SIMPLEX,.55,(255,255,255),2)
