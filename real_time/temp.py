@@ -780,6 +780,13 @@ def set_servo_position(level: float):
         _pending_latency_t = None
 
 
+MANUAL_PEDAL_START_PCT = 50.0
+
+def manual_pedal_servo_deg(percent: float) -> float:
+    ratio = max(0.0, min(1.0, (percent - MANUAL_PEDAL_START_PCT) / (100.0 - MANUAL_PEDAL_START_PCT)))
+    return SERVO_AEB_RELEASE_DEG + ratio * (SERVO_AEB_FULL_DEG - SERVO_AEB_RELEASE_DEG)
+
+
 def set_servo_deg(deg: float):
     """Normalized command coordinate: 40 release, 55 partial, 60 full; not measured physical angle."""
     set_servo_position(float(np.clip(deg, SERVO_AEB_RELEASE_DEG, SERVO_AEB_FULL_DEG)) / 100.0)
@@ -1397,7 +1404,7 @@ def main():
            wheel_circumference_m=WHEEL_CIRCUMFERENCE_M, ir_ppr=IR_PPR,
            safe_ttc=SAFE_TTC, fcw_ttc=FCW_TTC, partial_ttc=PARTIAL_TTC,
            max_test_kmh=MAX_TEST_KMH, stable_hold_s=STABLE_HOLD_S, stop_hold_s=STOP_HOLD_S,
-           servo_release_deg=SERVO_AEB_RELEASE_DEG, servo_partial_deg=SERVO_AEB_PARTIAL_DEG, servo_full_deg=SERVO_AEB_FULL_DEG)
+           servo_release_deg=SERVO_AEB_RELEASE_DEG, servo_partial_deg=SERVO_AEB_PARTIAL_DEG, servo_full_deg=SERVO_AEB_FULL_DEG, manual_pedal_start_pct=MANUAL_PEDAL_START_PCT)
     mode, state, strength = "AEB", "IDLE", "PARTIAL"
     presets = [k for k in (10,20,30) if k <= MAX_TEST_KMH]
     idx = 0
@@ -1488,7 +1495,7 @@ def main():
                 abort("Speed stabilization timeout")
             # Manual pedal in IDLE may exercise servo with drive power cut.
             if state in ("IDLE","INIT") and fresh:
-                set_servo_deg(SERVO_AEB_RELEASE_DEG+(SERVO_AEB_FULL_DEG-SERVO_AEB_RELEASE_DEG)*pedal_percent/100 if manual_override else SERVO_AEB_RELEASE_DEG)
+                set_servo_deg(manual_pedal_servo_deg(pedal_percent) if manual_override else SERVO_AEB_RELEASE_DEG)
             if active and fresh and (manual_override or (_pedal_trip and not manual_used)):
                 if not manual_used: event("PEDAL_PRESS", f"{pedal_percent:.1f}%")
                 manual_used=True
@@ -1557,7 +1564,7 @@ def main():
                 set_relay_output(True); stop_drive_motor()
                 brake_deg = (SERVO_AEB_PARTIAL_DEG if brake_mode=="PARTIAL" else SERVO_AEB_FULL_DEG if brake_mode=="EMERGENCY" else SERVO_AEB_RELEASE_DEG)
                 if manual_override:
-                    brake_deg=max(brake_deg,SERVO_AEB_RELEASE_DEG+(SERVO_AEB_FULL_DEG-SERVO_AEB_RELEASE_DEG)*pedal_percent/100)
+                    brake_deg=max(brake_deg,manual_pedal_servo_deg(pedal_percent))
                 if brake_mode=="MANUAL" and _pedal_trip and not manual_override:
                     brake_deg=SERVO_AEB_FULL_DEG  # brief tap was detected but position no longer available
                 _pending_latency_t=trigger_t
@@ -1572,7 +1579,7 @@ def main():
                     state=brake_mode="PARTIAL"; event("BRAKE_ESCALATION","PARTIAL")
                 auto_deg=SERVO_AEB_FULL_DEG if state=="EMERGENCY" else SERVO_AEB_PARTIAL_DEG if state=="PARTIAL" else SERVO_AEB_RELEASE_DEG
                 if manual_override:
-                    brake_deg=max(auto_deg,SERVO_AEB_RELEASE_DEG+(SERVO_AEB_FULL_DEG-SERVO_AEB_RELEASE_DEG)*pedal_percent/100)
+                    brake_deg=max(auto_deg,manual_pedal_servo_deg(pedal_percent))
                 else:
                     brake_deg=max(auto_deg,brake_deg)  # hold last request on release; no automatic restart
                 set_servo_deg(brake_deg)
