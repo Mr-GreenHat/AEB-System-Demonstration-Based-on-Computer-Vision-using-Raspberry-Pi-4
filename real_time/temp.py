@@ -296,7 +296,7 @@ _drive_shutdown = threading.Event()
 _drive_fault = None
 _main_heartbeat = 0.0
 DRIVE_POLL_S = 0.02
-MAIN_HEARTBEAT_LIMIT_S = 0.35
+MAIN_HEARTBEAT_LIMIT_S = 1.0
 DISPLAY_INTERVAL_S = 0.20
 COMPACT_W, COMPACT_H = 960, 540
 
