@@ -1791,6 +1791,58 @@ def main():
         if active: event("ABORT","Program exit")
         _vis.running=False
         if drive_thread is not None: drive_thread.join()
+        # Keep serial telemetry alive until the wheel is stationary.
+        # Never release on missing telemetry or an unconfirmed power cut.
+        if setup_done:
+            try:
+                set_relay_output(True)
+                deadline = time.monotonic() + 20.0
+                zero_start = None
+                last_sample = None
+                last_pulses = None
+                released = False
+                print("[SHUTDOWN] Waiting for stationary wheel; isolate motor supply.", flush=True)
+                while time.monotonic() < deadline:
+                    sample = _raw_ir
+                    now = time.perf_counter()
+                    if (sample is None or not _arduino.connected or _arduino_fault
+                            or not 0 <= now-sample[0] <= STALE_S
+                            or not sample[6] or sample[5] or _relay_command is not True):
+                        zero_start = None
+                        last_pulses = None
+                    elif sample[0] != last_sample:
+                        if sample[1] == 0 and sample[3] == last_pulses:
+                            if zero_start is None:
+                                zero_start = sample[0]
+                            if sample[0]-zero_start >= STOP_HOLD_S:
+                                # Require independent physical isolation before release.
+                                print("[SHUTDOWN] Wheel stationary. Physically isolate motor supply before releasing brake.", flush=True)
+                                # Restore terminal so the operator can confirm isolation.
+                                if terminal_state is not None:
+                                    termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, terminal_state)
+                                if sys.stdin.isatty() and input("Motor supply physically isolated? Type YES: ").strip() == "YES":
+                                    sample = _raw_ir
+                                    if (sample is not None and _arduino.connected and not _arduino_fault
+                                            and 0 <= time.perf_counter()-sample[0] <= STALE_S
+                                            and sample[1] == 0 and sample[3] == last_pulses
+                                            and sample[6] and not sample[5] and _relay_command is True):
+                                        if not _USE_PIGPIO:
+                                            print("[SHUTDOWN] Release PWM persistence requires pigpio; brake held.", flush=True)
+                                        else:
+                                            set_servo_us(SERVO_AEB_RELEASE_US)
+                                            time.sleep(1.5)
+                                            released = True
+                                            print(f"[SHUTDOWN] Released to {SERVO_AEB_RELEASE_US} us; PWM remains active.", flush=True)
+                                break
+                        else:
+                            zero_start = None
+                        last_pulses = sample[3]
+                        last_sample = sample[0]
+                    time.sleep(0.02)
+                if not released:
+                    print("[SHUTDOWN] Release not confirmed; brake held. Keep motor supply isolated.", flush=True)
+            except (Exception, KeyboardInterrupt) as exc:
+                print(f"[SHUTDOWN] Release cancelled: {exc}", flush=True)
         _arduino.close()
         if terminal_state is not None: termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, terminal_state)
         if args.gui: cv2.destroyAllWindows()
