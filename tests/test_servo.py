@@ -1,12 +1,15 @@
 
 """
 AEB Servo Brake Test
-DS3230 Digital Servo - 270 degrees
+DS3230 30kg Digital Servo (270 degrees)
 GPIO 18 via pigpio
 
-Release       = 0 degrees  (500 us)
-Partial brake = 30 degrees (722 us)
-Full brake    = 60 degrees (944 us)
+Reverse direction:
+    Release       = 0 degrees  (1500 us)
+    Partial brake = 30 degrees (1278 us)
+    Full brake    = 60 degrees (1056 us)
+
+Lower PWM = deeper braking.
 """
 
 import sys
@@ -22,12 +25,15 @@ import pigpio
 
 PIN_SERVO = 18
 
-# DS3230 270-degree specifications
+# DS3230 nominal servo specifications
 SERVO_MIN_US = 500
 SERVO_MAX_US = 2500
 SERVO_MAX_DEG = 270
 
-# Brake operating positions
+# Absolute release position
+RELEASE_US = 1500
+
+# Relative brake angles
 RELEASE_DEG = 0
 PARTIAL_DEG = 30
 FULL_DEG = 60
@@ -35,19 +41,10 @@ FULL_DEG = 60
 STEP_DEG = 5
 STARTUP_DELAY = 1.5
 
-# ==========================================
-# SERVO CONNECTION
-# ==========================================
-
-pi = pigpio.pi()
-
-if not pi.connected:
-    sys.exit(
-        "pigpio connection failed.\n"
-        "Start with: sudo pigpiod"
-    )
-
-print(f"[SERVO] Connected on GPIO {PIN_SERVO}")
+# PWM change per degree
+US_PER_DEG = (
+    SERVO_MAX_US - SERVO_MIN_US
+) / SERVO_MAX_DEG
 
 # ==========================================
 # SERVO FUNCTIONS
@@ -60,10 +57,14 @@ def deg_to_us(deg):
         min(float(deg), FULL_DEG)
     )
 
-    return round(
-        SERVO_MIN_US
-        + (deg / SERVO_MAX_DEG)
-        * (SERVO_MAX_US - SERVO_MIN_US)
+    # Reverse direction
+    us = round(
+        RELEASE_US - deg * US_PER_DEG
+    )
+
+    return max(
+        SERVO_MIN_US,
+        min(us, SERVO_MAX_US)
     )
 
 
@@ -110,7 +111,7 @@ def status(deg):
         mode = "FULL BRAKE"
 
     else:
-        mode = "MANUAL BRAKE"
+        mode = "INTERMEDIATE"
 
     return (
         f"\rAngle: {deg:5.1f} deg | "
@@ -128,11 +129,37 @@ def out(message):
 
 
 # ==========================================
+# VALIDATION
+# ==========================================
+
+if not (
+    SERVO_MIN_US
+    <= RELEASE_US - FULL_DEG * US_PER_DEG
+    < RELEASE_US
+    <= SERVO_MAX_US
+):
+    raise ValueError("Invalid servo configuration")
+
+# ==========================================
 # TERMINAL SETUP
 # ==========================================
 
 fd = sys.stdin.fileno()
 old_settings = termios.tcgetattr(fd)
+
+# ==========================================
+# SERVO CONNECTION
+# ==========================================
+
+pi = pigpio.pi()
+
+if not pi.connected:
+    sys.exit(
+        "pigpio connection failed.\n"
+        "Start with: sudo pigpiod"
+    )
+
+print(f"[SERVO] Connected on GPIO {PIN_SERVO}")
 
 # ==========================================
 # MAIN PROGRAM
@@ -148,7 +175,10 @@ try:
 
     tty.setraw(fd)
 
-    out("\r\n========== DS3230 AEB SERVO TEST ==========\r\n")
+    out("\r\n====================================\r\n")
+    out("     DS3230 AEB SERVO BRAKE TEST\r\n")
+    out("          REVERSE DIRECTION\r\n")
+    out("====================================\r\n")
 
     out(
         f"Release : {RELEASE_DEG} deg "
@@ -174,8 +204,8 @@ try:
     out("4     :               40 degrees\r\n")
     out("5     :               50 degrees\r\n")
     out("6 / f : Full brake    (60 degrees)\r\n")
-    out("+ / u : Increase 5 degrees\r\n")
-    out("- / d : Decrease 5 degrees\r\n")
+    out("+ / u : Increase braking by 5 degrees\r\n")
+    out("- / d : Decrease braking by 5 degrees\r\n")
     out("q     : Release and quit\r\n")
 
     out("------------------------------------\r\n\r\n")
@@ -245,11 +275,13 @@ finally:
 
     try:
 
+        # Return to absolute release position
         set_angle(RELEASE_DEG)
 
         time.sleep(1.5)
 
-        # Keep PWM active at release position.
+        # Keep release PWM active.
+        # Do not send a zero pulse width.
 
     finally:
 
@@ -262,7 +294,8 @@ finally:
         )
 
     out(
-        "\r\nReleased to 0 degrees (500 us)."
+        f"\r\nReleased to {RELEASE_DEG} degrees "
+        f"({RELEASE_US} us)."
         "\r\nRelease PWM remains active "
         "while pigpiod is running."
         "\r\nDone.\r\n"
