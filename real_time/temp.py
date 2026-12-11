@@ -1434,6 +1434,7 @@ MAX_TEST_KMH = 20  # change to 30 ONLY after verifying ratings, guards and cutof
 
 
 STABLE_TOLERANCE = 0.05  # actual measured speed; no target substitution
+TRIGGER_TOLERANCE = 0.10  # provisional experimental tolerance after READY
 
 
 def telemetry_problem(sample=None):
@@ -1509,7 +1510,7 @@ def main():
     last_terminal_status=0.0
     cv2.setNumThreads(1)  # avoid OpenCV parallel rendering competing with control
     _rec = ResearchRecorder()
-    record("settings", kp=_RPM_KP, ki=_RPM_KI, kd=_RPM_KD, smooth_n=_RPM_SMOOTH_N, startup_pwm_per_s=SOFT_START_PWM_RATE, takeover_ratio=TAKEOVER_RATIO, pwm_rise_per_s=PWM_RISE_PER_SECOND, stable_tolerance=STABLE_TOLERANCE,
+    record("settings", kp=_RPM_KP, ki=_RPM_KI, kd=_RPM_KD, smooth_n=_RPM_SMOOTH_N, startup_pwm_per_s=SOFT_START_PWM_RATE, takeover_ratio=TAKEOVER_RATIO, pwm_rise_per_s=PWM_RISE_PER_SECOND, stable_tolerance=STABLE_TOLERANCE, trigger_tolerance=TRIGGER_TOLERANCE,
            wheel_circumference_m=WHEEL_CIRCUMFERENCE_M, ir_ppr=IR_PPR,
            safe_ttc=SAFE_TTC, fcw_ttc=FCW_TTC, partial_ttc=PARTIAL_TTC,
            max_test_kmh=MAX_TEST_KMH, stable_hold_s=STABLE_HOLD_S, stop_hold_s=STOP_HOLD_S,
@@ -1634,7 +1635,7 @@ def main():
             with _vis.lock:
                 frame, live, vision_age = _vis.frame, _vis.distance, now-_vis.updated
             if active and not fresh: abort(telemetry_issue or "Telemetry unavailable")
-            if active and state in ("SPINUP","READY","PEDAL_RUN") and now-_rpm_started>SPINUP_LIMIT_S:
+            if active and state == "SPINUP" and now-_rpm_started>SPINUP_LIMIT_S:
                 abort("Speed stabilization timeout")
             # Manual pedal in IDLE may exercise servo with drive power cut.
             if state in ("IDLE","INIT") and fresh:
@@ -1685,7 +1686,11 @@ def main():
                     event("START"); state="SPINUP"; set_servo_deg(SERVO_AEB_RELEASE_DEG)
                     with _drive_lock:
                         set_drive_speed_mps(target); set_relay_output(False)
-                elif action == "start" and state == "READY" and stable:
+                elif action == "start" and state == "READY":
+                    if not fresh or _rpm_phase != "PI" or abs(speed-target) > target*TRIGGER_TOLERANCE:
+                        event("TRIGGER_BLOCKED", "Speed or telemetry outside trigger tolerance")
+                        continue
+                    record("trigger_speed", mode=mode, target_mps=target, speed_mps=speed, raw_speed_mps=ir[2])
                     if mode=="BRAKE": state="TRIGGER"; brake_mode=strength
                     elif mode=="PEDAL": state="PEDAL_RUN"; event("SCENARIO_START")
                     else:
@@ -1693,9 +1698,18 @@ def main():
                         initial=live; origin_pulses=ir[3]; state="RUN"
                         record("scenario_start", camera_m=initial, reference_m=float(reference) if reference else None, pulses=origin_pulses, speed_mps=speed)
                         event("SCENARIO_START")
-            if state in ("SPINUP","READY"):
-                state="READY" if stable else "SPINUP"
-                message="START to trigger" if stable else "Waiting for speed within 5% for 3 s"
+            if state == "SPINUP":
+                if stable:
+                    state = "READY"
+                    message = "START to trigger"
+                else:
+                    message = "Waiting for speed within 5% for 3 s"
+            elif state == "READY":
+                # READY is latched; faults and operator stops still take precedence.
+                if fresh and _rpm_phase == "PI" and abs(speed-target) <= target*TRIGGER_TOLERANCE:
+                    message = "START to trigger"
+                else:
+                    message = "READY; waiting for speed within 10% to trigger"
             remaining = None; ttc = math.inf
             if active and origin_pulses is not None and fresh:
                 remaining=initial-(ir[3]-origin_pulses)*WHEEL_CIRCUMFERENCE_M/IR_PPR
