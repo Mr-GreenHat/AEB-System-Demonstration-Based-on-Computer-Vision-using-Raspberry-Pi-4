@@ -565,8 +565,14 @@ def tick_rpm_controller():
     _rpm_prev_enc_t=sample[0]
     dt=max(0.,min(.1,now-_rpm_last_step)); _rpm_last_step=now
     rpm=sample[7]; error=_rpm_target-rpm
-    if rpm>1.15*_rpm_target: raise RuntimeError("Wheel overspeed")
-    if _rpm_phase=="SOFT_START":
+    # Recover from target-relative overshoot without aborting the trial.
+    # The independent absolute raw-speed check in telemetry_problem remains active.
+    if rpm > 1.15 * _rpm_target:
+        _rpm_phase = "PI"
+        _rpm_output = 0.0
+        _rpm_i = 0.0
+        _rpm_p = _RPM_KP * error
+    elif _rpm_phase=="SOFT_START":
         if now-_rpm_started>=STARTUP_TIMEOUT: raise RuntimeError("Soft start timeout")
         _rpm_ready=_rpm_ready+1 if rpm>=TAKEOVER_RATIO*_rpm_target else 0
         if _rpm_ready>=TAKEOVER_SAMPLES:
