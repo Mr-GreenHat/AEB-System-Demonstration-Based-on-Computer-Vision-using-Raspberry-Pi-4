@@ -214,11 +214,13 @@ SPEED_PRESETS_MPS = [2.78, 5.56, 8.33]  # 10, 20, 30 km/h
 SPEED_PRESETS_PWM = [51,   96,   140]   # measured open-loop PWM for each speed
 _speed_preset_idx = len(SPEED_PRESETS_MPS) - 1
 
-SERVO_RELEASE_US        = 2000
-SERVO_FULL_US           = 1000
-SERVO_AEB_RELEASE_DEG   = 40    # rest / no-brake position (physical 0 of brake travel)
-SERVO_AEB_PARTIAL_DEG   = 58    # partial brake (PARTIAL state)
-SERVO_AEB_FULL_DEG      = 60    # full brake (EMERGENCY state)
+# DS3230 calibrated absolute pulse widths; increasing pulse = deeper brake.
+SERVO_AEB_RELEASE_US = 500
+SERVO_AEB_PARTIAL_US = 796  # latest explicitly reported partial; test script used 722
+SERVO_AEB_FULL_US    = 944
+if not 500 <= SERVO_AEB_RELEASE_US < SERVO_AEB_PARTIAL_US < SERVO_AEB_FULL_US <= 2500:
+    raise ValueError("Invalid brake servo calibration")
+
 PEDAL_FULL_PERCENT      = 100.0  # pedal % = full servo travel (recalibrated Arduino, pedal now reads 0–100%)
 
 # DS3230 servo (270° version) physical parameters for system latency calculation.
@@ -699,10 +701,11 @@ def setup_gpio():
             bouncetime=50,
         )
 
-    _release_pulse_us = int(SERVO_RELEASE_US + (SERVO_AEB_RELEASE_DEG / 100.0) * (SERVO_FULL_US - SERVO_RELEASE_US))
+    _release_pulse_us = SERVO_AEB_RELEASE_US
     _last_servo_pulse_us = _release_pulse_us
     if _USE_PIGPIO:
-        _pigpio_pi.set_servo_pulsewidth(PIN_SERVO, _release_pulse_us)
+        result = _pigpio_pi.set_servo_pulsewidth(PIN_SERVO, _release_pulse_us)
+        if result != 0: raise RuntimeError(f"Servo release command failed: {result}")
         print("[GPIO] Servo on pigpio hardware timing.", flush=True)
     else:
         GPIO.setup(PIN_SERVO, GPIO.OUT)
@@ -716,7 +719,7 @@ def cleanup_gpio():
         try:
             set_warning_output(False)
             set_relay_output(True)
-            set_servo_deg(SERVO_AEB_RELEASE_DEG)
+            set_servo_us(SERVO_AEB_RELEASE_US)
             time.sleep(0.3)
         except Exception:
             pass
@@ -794,29 +797,30 @@ def set_brake_output(level: float):
     This does NOT control the MDD10 drive motor.
     """
     level = float(np.clip(level, 0.0, 1.0))
-    set_servo_deg(SERVO_AEB_RELEASE_DEG + level * (SERVO_AEB_FULL_DEG - SERVO_AEB_RELEASE_DEG))
+    set_servo_us(SERVO_AEB_RELEASE_US + level * (SERVO_AEB_FULL_US - SERVO_AEB_RELEASE_US))
 
 
-def set_servo_position(level: float):
+def set_servo_us(us: float):
     global _last_servo_pulse_us, _pending_latency_t, _latency_log
-    level = float(np.clip(level, SERVO_AEB_RELEASE_DEG / 100.0, SERVO_AEB_FULL_DEG / 100.0))
-    pulse_us = int(SERVO_RELEASE_US + level * (SERVO_FULL_US - SERVO_RELEASE_US))
+    pulse_us = round(float(np.clip(us, SERVO_AEB_RELEASE_US, SERVO_AEB_FULL_US)))
 
     prev_pulse = _last_servo_pulse_us
     if pulse_us == prev_pulse:
         _pending_latency_t = None
         return
-    _last_servo_pulse_us = pulse_us
-
     if not _ON_RPI:
         _pending_latency_t = None
         return
 
     if _USE_PIGPIO and _pigpio_pi is not None:
-        _pigpio_pi.set_servo_pulsewidth(PIN_SERVO, pulse_us)
+        result = _pigpio_pi.set_servo_pulsewidth(PIN_SERVO, pulse_us)
+        if result != 0: raise RuntimeError(f"Servo command failed: {result}")
     elif _servo_pwm is not None:
         _servo_pwm.ChangeDutyCycle(pulse_us / 20000.0 * 100.0)
 
+    else:
+        raise RuntimeError("No servo PWM backend")
+    _last_servo_pulse_us = pulse_us
     record("servo", pulse_us=pulse_us, previous_pulse_us=prev_pulse, aeb_trigger_clock=_pending_latency_t)
     if _pending_latency_t is not None and prev_pulse is not None:
         t_cmd = time.perf_counter()
@@ -847,14 +851,10 @@ def set_servo_position(level: float):
 
 MANUAL_PEDAL_START_PCT = 50.0
 
-def manual_pedal_servo_deg(percent: float) -> float:
+def manual_pedal_servo_us(percent: float) -> float:
     ratio = max(0.0, min(1.0, (percent - MANUAL_PEDAL_START_PCT) / (100.0 - MANUAL_PEDAL_START_PCT)))
-    return SERVO_AEB_RELEASE_DEG + ratio * (SERVO_AEB_FULL_DEG - SERVO_AEB_RELEASE_DEG)
+    return SERVO_AEB_RELEASE_US + ratio * (SERVO_AEB_FULL_US - SERVO_AEB_RELEASE_US)
 
-
-def set_servo_deg(deg: float):
-    """Normalized command coordinate: 40 release, 58 partial, 60 full; not measured physical angle."""
-    set_servo_position(float(np.clip(deg, SERVO_AEB_RELEASE_DEG, SERVO_AEB_FULL_DEG)) / 100.0)
 
 
 # ============================================================
@@ -1483,7 +1483,7 @@ def export_trial_plots(folder):
         for v in (SAFE_TTC,FCW_TTC,PARTIAL_TTC): axes[2].axhline(v,ls="--",alpha=.4)
         axes[3].plot(t,values("pwm_last_sent")); axes[3].set_ylabel("PWM command")
         axes[4].plot(t,values("pedal_percent"),label="Pedal %")
-        axes[4].plot(t,np.clip((1600-values("servo_us"))/200*100, 0, 100),label="Brake command %"); axes[4].set_ylabel("Command (%)"); axes[4].legend()
+        axes[4].plot(t,np.clip((values("servo_us")-SERVO_AEB_RELEASE_US)/(SERVO_AEB_FULL_US-SERVO_AEB_RELEASE_US)*100, 0, 100),label="Brake command %"); axes[4].set_ylabel("Command (%)"); axes[4].legend()
         prior=None
         for j,r in enumerate(selected):
             st=r["state"]
@@ -1517,7 +1517,7 @@ def main():
            wheel_circumference_m=WHEEL_CIRCUMFERENCE_M, ir_ppr=IR_PPR,
            safe_ttc=SAFE_TTC, fcw_ttc=FCW_TTC, partial_ttc=PARTIAL_TTC,
            max_test_kmh=MAX_TEST_KMH, stable_hold_s=STABLE_HOLD_S, stop_hold_s=STOP_HOLD_S,
-           servo_release_deg=SERVO_AEB_RELEASE_DEG, servo_partial_deg=SERVO_AEB_PARTIAL_DEG, servo_full_deg=SERVO_AEB_FULL_DEG, manual_pedal_start_pct=MANUAL_PEDAL_START_PCT)
+           servo_release_us=SERVO_AEB_RELEASE_US, servo_partial_us=SERVO_AEB_PARTIAL_US, servo_full_us=SERVO_AEB_FULL_US, manual_pedal_start_pct=MANUAL_PEDAL_START_PCT)
     mode, state, strength = ("BRAKE" if args.no_vision else "AEB"), "IDLE", "PARTIAL"
     presets = [k for k in (10,20,30) if k <= MAX_TEST_KMH]
     idx = 0
@@ -1525,7 +1525,7 @@ def main():
     initial = origin_pulses = brake_pulses = None
     reference = ""
     trigger_t = None
-    brake_deg = SERVO_AEB_RELEASE_DEG
+    brake_us = SERVO_AEB_RELEASE_US
     brake_mode = ""
     manual_used = False
     collision = False
@@ -1549,7 +1549,7 @@ def main():
     def safe_hold():
         set_relay_output(True)
         stop_drive_motor()
-        set_servo_deg(SERVO_AEB_FULL_DEG)
+        set_servo_us(SERVO_AEB_FULL_US)
         set_warning_output(True)
     def abort(reason):
         nonlocal state, active, message
@@ -1642,7 +1642,7 @@ def main():
                 abort("Spinup time limit; operator trigger not received")
             # Manual pedal in IDLE may exercise servo with drive power cut.
             if state in ("IDLE","INIT") and fresh:
-                set_servo_deg(manual_pedal_servo_deg(pedal_percent) if manual_override else SERVO_AEB_RELEASE_DEG)
+                set_servo_us(manual_pedal_servo_us(pedal_percent) if manual_override else SERVO_AEB_RELEASE_US)
             if active and fresh and (manual_override or (_pedal_trip and not manual_used)):
                 if not manual_used: event("PEDAL_PRESS", f"{pedal_percent:.1f}%")
                 manual_used=True
@@ -1658,11 +1658,11 @@ def main():
                     if _drive_fault: message="Restart program after controller fault"; continue
                     if not stopped or manual_override: message=telemetry_issue or ("Release pedal" if manual_override else "Wait for stationary wheel"); continue
                     set_relay_output(True); stop_drive_motor()
-                    set_servo_deg(SERVO_AEB_RELEASE_DEG); set_warning_output(False)
+                    set_servo_us(SERVO_AEB_RELEASE_US); set_warning_output(False)
                     if action == "mode":
                         mode = ({"BRAKE":"PEDAL","PEDAL":"BRAKE"} if args.no_vision else {"AEB":"BRAKE","BRAKE":"PEDAL","PEDAL":"AEB"})[mode]
                     state="IDLE"; initial=origin_pulses=brake_pulses=trigger_t=None
-                    reference=""; collision=False; manual_used=False; _pedal_trip=False; brake_deg=SERVO_AEB_RELEASE_DEG; brake_mode=""; times.clear(); speeds.clear()
+                    reference=""; collision=False; manual_used=False; _pedal_trip=False; brake_us=SERVO_AEB_RELEASE_US; brake_mode=""; times.clear(); speeds.clear()
                     message="Select speed; START to arm"; continue
                 if state == "IDLE" and not active:
                     if action == "speed": idx=(idx+1)%len(presets); target=presets[idx]/3.6
@@ -1674,7 +1674,7 @@ def main():
                         if state=="SPINUP":
                             _trial+=1; active=True; stable_since=None; trigger_t=None; collision=False
                             record("trial_start", mode=mode, target_kmh=presets[idx], strength=strength if mode=="BRAKE" else "MANUAL", initial_m=None, reference_m=None, camera_m=None, source="preset_brake" if mode=="BRAKE" else "pedal")
-                            event("START"); set_servo_deg(SERVO_AEB_RELEASE_DEG)
+                            event("START"); set_servo_us(SERVO_AEB_RELEASE_US)
                             with _drive_lock:
                                 set_drive_speed_mps(target); set_relay_output(False)
                 elif action == "start" and state == "INIT":
@@ -1686,7 +1686,7 @@ def main():
                     initial=live  # camera estimate drives scenario; tape reference separate
                     _trial+=1; active=True; stable_since=None; trigger_t=None; collision=False
                     record("trial_start", mode=mode, target_kmh=presets[idx], strength="AUTO", initial_m=initial, reference_m=ref, camera_m=live, source="camera")
-                    event("START"); state="SPINUP"; set_servo_deg(SERVO_AEB_RELEASE_DEG)
+                    event("START"); state="SPINUP"; set_servo_us(SERVO_AEB_RELEASE_US)
                     with _drive_lock:
                         set_drive_speed_mps(target); set_relay_output(False)
                 elif action == "start" and state in ("SPINUP", "READY"):
@@ -1732,27 +1732,27 @@ def main():
                 record("brake_trigger", mode=mode, strength=brake_mode, speed_mps=speed, pulses=brake_pulses, ttc_s=ttc if math.isfinite(ttc) else None)
                 # Cut propulsion independently of servo power.
                 set_relay_output(True); stop_drive_motor()
-                brake_deg = (SERVO_AEB_PARTIAL_DEG if brake_mode=="PARTIAL" else SERVO_AEB_FULL_DEG if brake_mode=="EMERGENCY" else SERVO_AEB_RELEASE_DEG)
+                brake_us = (SERVO_AEB_PARTIAL_US if brake_mode=="PARTIAL" else SERVO_AEB_FULL_US if brake_mode=="EMERGENCY" else SERVO_AEB_RELEASE_US)
                 if manual_override:
-                    brake_deg=max(brake_deg,manual_pedal_servo_deg(pedal_percent))
+                    brake_us=max(brake_us,manual_pedal_servo_us(pedal_percent))
                 if brake_mode=="MANUAL" and _pedal_trip and not manual_override:
-                    brake_deg=SERVO_AEB_FULL_DEG  # brief tap was detected but position no longer available
+                    brake_us=SERVO_AEB_FULL_US  # brief tap was detected but position no longer available
                 _pending_latency_t=trigger_t
-                set_servo_deg(brake_deg)
+                set_servo_us(brake_us)
                 event("BRAKE_COMMAND",brake_mode); set_warning_output(True)
             if active and fresh and state in ("PARTIAL","EMERGENCY","MANUAL"):
                 # Automatic braking is latched and may escalate, never downgrade.
                 if mode=="AEB" and origin_pulses is not None and state!="EMERGENCY" and ttc_status(ttc)=="EMERGENCY":
-                    state=brake_mode="EMERGENCY"; brake_deg=SERVO_AEB_FULL_DEG
+                    state=brake_mode="EMERGENCY"; brake_us=SERVO_AEB_FULL_US
                     event("BRAKE_ESCALATION","EMERGENCY")
                 elif mode=="AEB" and origin_pulses is not None and state=="MANUAL" and ttc_status(ttc)=="PARTIAL":
                     state=brake_mode="PARTIAL"; event("BRAKE_ESCALATION","PARTIAL")
-                auto_deg=SERVO_AEB_FULL_DEG if state=="EMERGENCY" else SERVO_AEB_PARTIAL_DEG if state=="PARTIAL" else SERVO_AEB_RELEASE_DEG
+                auto_us=SERVO_AEB_FULL_US if state=="EMERGENCY" else SERVO_AEB_PARTIAL_US if state=="PARTIAL" else SERVO_AEB_RELEASE_US
                 if manual_override:
-                    brake_deg=max(auto_deg,manual_pedal_servo_deg(pedal_percent))
+                    brake_us=max(auto_us,manual_pedal_servo_us(pedal_percent))
                 else:
-                    brake_deg=max(auto_deg,brake_deg)  # hold last request on release; no automatic restart
-                set_servo_deg(brake_deg)
+                    brake_us=max(auto_us,brake_us)  # hold last request on release; no automatic restart
+                set_servo_us(brake_us)
             if _relay_open_after is not None and now>=_relay_open_after:
                 cancel_relay_cut(); set_relay_output(True)
             if active and state in ("PARTIAL","EMERGENCY","MANUAL") and stopped and trigger_t is not None and now-trigger_t>=STOP_HOLD_S:
@@ -1767,7 +1767,7 @@ def main():
             record("control", mode=mode,state=state,target_mps=target,ir_speed_mps=speed if fresh else None,raw_wheel_speed_mps=ir[2] if fresh else None,ir_pulses=ir[3] if ir else None,wheel_rpm=_enc_rpm_smoothed,controller_phase=_rpm_phase,pwm_last_sent=_arduino.last_pwm,servo_us=_last_servo_pulse_us,relay_cut_command=_relay_command,camera_distance_m=live,vision_age_s=vision_age,virtual_distance_m=remaining,ttc_s=ttc if math.isfinite(ttc) else None,pedal_percent=pedal_percent,pedal_pressed=manual_override,pedal_valid=_pedal_valid,telemetry_valid=fresh,telemetry_issue=telemetry_issue or "",stable=stable,collision=collision)
             times.append(now-_rec.start); speeds.append(speed if fresh else 0.0)
             times=times[-1000:]; speeds=speeds[-1000:]
-            _ds.update(state=state,heading=f"{mode} | {strength if mode=='BRAKE' else 'AUTO'} | {message}"[:75],current_speed=speed if fresh else 0,manual_speed_mps=target,virtual_distance=remaining,ttc=ttc,brake_on=state in ("PARTIAL","EMERGENCY","MANUAL","STOP","FAULT") or manual_override,warning_on=bool(_warning_command),brake_level=0 if _last_servo_pulse_us is None else min(1,max(0,(1600-_last_servo_pulse_us)/200)),manual_override=manual_override,pedal_percent=pedal_percent,time_log=times,speed_log=speeds,locked_initial_distance=initial,robot_z=initial-remaining if initial is not None and remaining is not None else 0)
+            _ds.update(state=state,heading=f"{mode} | {strength if mode=='BRAKE' else 'AUTO'} | {message}"[:75],current_speed=speed if fresh else 0,manual_speed_mps=target,virtual_distance=remaining,ttc=ttc,brake_on=state in ("PARTIAL","EMERGENCY","MANUAL","STOP","FAULT") or manual_override,warning_on=bool(_warning_command),brake_level=0 if _last_servo_pulse_us is None else min(1,max(0,(_last_servo_pulse_us-SERVO_AEB_RELEASE_US)/(SERVO_AEB_FULL_US-SERVO_AEB_RELEASE_US))),manual_override=manual_override,pedal_percent=pedal_percent,time_log=times,speed_log=speeds,locked_initial_distance=initial,robot_z=initial-remaining if initial is not None and remaining is not None else 0)
             if not args.gui and now-last_terminal_status>=1.0:
                 print(f"[STATUS] {mode} {state} target={target*3.6:.1f}km/h RPM={_enc_rpm_smoothed:.1f} PWM={_arduino.last_pwm} pulses={ir[3] if ir else None} pedal={pedal_percent:.1f}% relay_cut={_relay_command} reference={reference} camera={live} | {message}", flush=True)
                 last_terminal_status=now
