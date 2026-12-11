@@ -484,7 +484,7 @@ class ArduinoLink:
         arduino_pulse_count, arduino_direction = pulses, direction
         ir_rpm, ir_speed_mps, ir_pulse_count = rpm, speed, pulses
         last_telemetry_time = last_ir_telemetry_time = _rpm_last_enc_t = t
-        record("ir", rpm=rpm, speed_mps=speed, pulses=pulses)
+        record("ir", rpm=rpm, speed_mps=speed, pulses=pulses, sample_time_s=t-_rec.start if _rec else None)
         record("pedal", percent=pct, pressed=pressed, adc=adc, voltage=voltage, valid=valid)
         # Publish one coherent sample last. No second/independent encoder is claimed.
         _raw_ir = (t, rpm, speed, pulses, pct, bool(pressed), bool(valid), _enc_rpm_smoothed)
@@ -821,7 +821,7 @@ def set_servo_us(us: float):
     else:
         raise RuntimeError("No servo PWM backend")
     _last_servo_pulse_us = pulse_us
-    record("servo", pulse_us=pulse_us, previous_pulse_us=prev_pulse, aeb_trigger_clock=_pending_latency_t)
+    record("servo", pulse_us=pulse_us, previous_pulse_us=prev_pulse, aeb_trigger_clock=_pending_latency_t, command_clock_s=time.perf_counter()-_rec.start if _rec else None)
     if _pending_latency_t is not None and prev_pulse is not None:
         t_cmd = time.perf_counter()
         tau_elec = t_cmd - _pending_latency_t
@@ -1777,7 +1777,7 @@ def main():
                 cancel_relay_cut(); set_relay_output(True)
             if active and state in ("PARTIAL","EMERGENCY","MANUAL") and stopped and trigger_t is not None and now-trigger_t>=STOP_HOLD_S:
                 event("STOP_CONFIRMED", "virtual_collision" if collision else "no_virtual_collision")
-                record("trial_end", mode=mode, strength=brake_mode, stop_pulses=ir[3], equivalent_distance_m=(ir[3]-brake_pulses)*WHEEL_CIRCUMFERENCE_M/IR_PPR, collision=collision if mode=="AEB" and origin_pulses is not None else None, manual_used=manual_used, duration_s=now-trigger_t)
+                record("trial_end", mode=mode, strength=brake_mode, stop_pulses=ir[3], scenario_start_pulses=origin_pulses, first_brake_pulses=brake_pulses, reference_m=float(reference) if reference else None, initial_camera_m=initial, first_zero_observed_s=zero_since-_rec.start if zero_since is not None else None, equivalent_distance_m=(ir[3]-brake_pulses)*WHEEL_CIRCUMFERENCE_M/IR_PPR, collision=collision if mode=="AEB" and origin_pulses is not None else None, manual_used=manual_used, duration_s=now-trigger_t)
                 active=False; state="STOP"
                 completed_stop_pulses = ir[3]
                 message="Saved; brake held until pedal released"
@@ -1800,7 +1800,7 @@ def main():
             if state=="FAULT": cancel_relay_cut()
             # RPM control runs in drive_worker; main owns AEB decisions and display.
             if state!=last_state: event("STATE",state); last_state=state
-            record("control", mode=mode,state=state,target_mps=target,ir_speed_mps=speed if fresh else None,raw_wheel_speed_mps=ir[2] if fresh else None,ir_pulses=ir[3] if ir else None,wheel_rpm=_enc_rpm_smoothed,controller_phase=_rpm_phase,pwm_last_sent=_arduino.last_pwm,servo_us=_last_servo_pulse_us,relay_cut_command=_relay_command,camera_distance_m=live,vision_age_s=vision_age,virtual_distance_m=remaining,ttc_s=ttc if math.isfinite(ttc) else None,pedal_percent=pedal_percent,pedal_pressed=manual_override,pedal_valid=_pedal_valid,telemetry_valid=fresh,telemetry_issue=telemetry_issue or "",stable=stable,collision=collision)
+            record("control", mode=mode,state=state,target_mps=target, sample_time_s=ir[0]-_rec.start if ir else None, scenario_travel_m=(ir[3]-origin_pulses)*WHEEL_CIRCUMFERENCE_M/IR_PPR if ir and origin_pulses is not None else None,ir_speed_mps=speed if fresh else None,raw_wheel_speed_mps=ir[2] if fresh else None,ir_pulses=ir[3] if ir else None,wheel_rpm=_enc_rpm_smoothed,controller_phase=_rpm_phase,pwm_last_sent=_arduino.last_pwm,servo_us=_last_servo_pulse_us,relay_cut_command=_relay_command,camera_distance_m=live,vision_age_s=vision_age,virtual_distance_m=remaining,ttc_s=ttc if math.isfinite(ttc) else None,pedal_percent=pedal_percent,pedal_pressed=manual_override,pedal_valid=_pedal_valid,telemetry_valid=fresh,telemetry_issue=telemetry_issue or "",stable=stable,collision=collision)
             times.append(now-_rec.start); speeds.append(speed if fresh else 0.0)
             times=times[-1000:]; speeds=speeds[-1000:]
             _ds.update(state=state,heading=f"{mode} | {strength if mode=='BRAKE' else 'AUTO'} | {message}"[:75],current_speed=speed if fresh else 0,manual_speed_mps=target,virtual_distance=remaining,ttc=ttc,brake_on=(_last_servo_pulse_us is not None and _last_servo_pulse_us > SERVO_AEB_RELEASE_US) or manual_override,warning_on=bool(_warning_command),brake_level=0 if _last_servo_pulse_us is None else min(1,max(0,(_last_servo_pulse_us-SERVO_AEB_RELEASE_US)/(SERVO_AEB_FULL_US-SERVO_AEB_RELEASE_US))),manual_override=manual_override,pedal_percent=pedal_percent,time_log=times,speed_log=speeds,locked_initial_distance=initial,robot_z=initial-remaining if initial is not None and remaining is not None else 0)
