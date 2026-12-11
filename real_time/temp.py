@@ -216,7 +216,7 @@ _speed_preset_idx = len(SPEED_PRESETS_MPS) - 1
 
 # DS3230 calibrated absolute pulse widths; increasing pulse = deeper brake.
 SERVO_AEB_RELEASE_US = 500
-SERVO_AEB_PARTIAL_US = 796  # latest explicitly reported partial; test script used 722
+SERVO_AEB_PARTIAL_US = 850  # calibrated command requested by operator
 SERVO_AEB_FULL_US    = 944
 if not 500 <= SERVO_AEB_RELEASE_US < SERVO_AEB_PARTIAL_US < SERVO_AEB_FULL_US <= 2500:
     raise ValueError("Invalid brake servo calibration")
@@ -1431,7 +1431,7 @@ IR_PPR = 48
 STALE_S = 0.5
 STOP_HOLD_S = 1.0
 STABLE_HOLD_S = 3.0
-MAX_TEST_KMH = 30  # change to 30 ONLY after verifying ratings, guards and cutoff
+MAX_TEST_KMH = 20  # change to 30 ONLY after verifying ratings, guards and cutoff
 
 
 STABLE_TOLERANCE = 0.05  # actual measured speed; no target substitution
@@ -1495,7 +1495,7 @@ def export_trial_plots(folder):
 
 
 def main():
-    global _rec, _trial, manual_speed_mps, _pending_latency_t, _pedal_trip, _main_heartbeat
+    global _rec, _trial, manual_speed_mps, _pending_latency_t, _pedal_trip, _main_heartbeat, MAX_TEST_KMH
     if not _ON_RPI:
         raise RuntimeError("Physical Raspberry Pi required")
     parser=argparse.ArgumentParser()
@@ -1504,7 +1504,10 @@ def main():
     display.add_argument("--no-gui", dest="gui", action="store_false", help="Terminal-only display")
     parser.set_defaults(gui=True)
     parser.add_argument("--no-vision", action="store_true", help="Skip YOLO and camera entirely; BRAKE/PEDAL modes only")
+    parser.add_argument("--enable-30", action="store_true", help="Enable 30 km/h only after verifying rig ratings, guards and independent cutoff")
     args=parser.parse_args()
+    if args.enable_30:
+        MAX_TEST_KMH = 30
     if not args.gui and not sys.stdin.isatty():
         raise RuntimeError("Run in an interactive terminal, or use --gui")
     terminal_state=None
@@ -1532,6 +1535,7 @@ def main():
     pressed_at = [None]*3
     last_ir_seen = None
     last_zero_pulses = None
+    completed_stop_pulses = None
     drive_thread = None
     last_display = 0.0
     previous_loop = 0.0
@@ -1756,7 +1760,23 @@ def main():
             if active and state in ("PARTIAL","EMERGENCY","MANUAL") and stopped and trigger_t is not None and now-trigger_t>=STOP_HOLD_S:
                 event("STOP_CONFIRMED", "virtual_collision" if collision else "no_virtual_collision")
                 record("trial_end", mode=mode, strength=brake_mode, stop_pulses=ir[3], equivalent_distance_m=(ir[3]-brake_pulses)*WHEEL_CIRCUMFERENCE_M/IR_PPR, collision=collision if mode=="AEB" and origin_pulses is not None else None, manual_used=manual_used, duration_s=now-trigger_t)
-                active=False; state="STOP"; message="Saved; brake held; RESET for next trial"
+                active=False; state="STOP"
+                completed_stop_pulses = ir[3]
+                message="Saved; brake held until pedal released"
+            if state == "STOP" and completed_stop_pulses is not None:
+                if not fresh or ir[3] != completed_stop_pulses or ir[1] != 0:
+                    abort("Telemetry lost or wheel movement detected after stop")
+                elif (stopped and not manual_override and not ir[5]
+                      and _relay_command is True and _rpm_target == 0
+                      and _arduino.last_pwm == 0):
+                    if _last_servo_pulse_us != SERVO_AEB_RELEASE_US:
+                        set_servo_us(SERVO_AEB_RELEASE_US)
+                        event("BRAKE_RELEASE", "500 us after confirmed stop")
+                    set_warning_output(False)
+                    message="Saved; brake released; RESET for next trial"
+                elif manual_override or ir[5]:
+                    set_servo_us(max(brake_us, manual_pedal_servo_us(pedal_percent)))
+                    message="Saved; release pedal to release brake"
             if active and trigger_t is not None and now-trigger_t>20.0: abort("Wheel failed to stop within observation limit")
             if active and now-_rpm_started>60.0: abort("Trial time limit")
             if state=="FAULT": cancel_relay_cut()
@@ -1765,7 +1785,7 @@ def main():
             record("control", mode=mode,state=state,target_mps=target,ir_speed_mps=speed if fresh else None,raw_wheel_speed_mps=ir[2] if fresh else None,ir_pulses=ir[3] if ir else None,wheel_rpm=_enc_rpm_smoothed,controller_phase=_rpm_phase,pwm_last_sent=_arduino.last_pwm,servo_us=_last_servo_pulse_us,relay_cut_command=_relay_command,camera_distance_m=live,vision_age_s=vision_age,virtual_distance_m=remaining,ttc_s=ttc if math.isfinite(ttc) else None,pedal_percent=pedal_percent,pedal_pressed=manual_override,pedal_valid=_pedal_valid,telemetry_valid=fresh,telemetry_issue=telemetry_issue or "",stable=stable,collision=collision)
             times.append(now-_rec.start); speeds.append(speed if fresh else 0.0)
             times=times[-1000:]; speeds=speeds[-1000:]
-            _ds.update(state=state,heading=f"{mode} | {strength if mode=='BRAKE' else 'AUTO'} | {message}"[:75],current_speed=speed if fresh else 0,manual_speed_mps=target,virtual_distance=remaining,ttc=ttc,brake_on=state in ("PARTIAL","EMERGENCY","MANUAL","STOP","FAULT") or manual_override,warning_on=bool(_warning_command),brake_level=0 if _last_servo_pulse_us is None else min(1,max(0,(_last_servo_pulse_us-SERVO_AEB_RELEASE_US)/(SERVO_AEB_FULL_US-SERVO_AEB_RELEASE_US))),manual_override=manual_override,pedal_percent=pedal_percent,time_log=times,speed_log=speeds,locked_initial_distance=initial,robot_z=initial-remaining if initial is not None and remaining is not None else 0)
+            _ds.update(state=state,heading=f"{mode} | {strength if mode=='BRAKE' else 'AUTO'} | {message}"[:75],current_speed=speed if fresh else 0,manual_speed_mps=target,virtual_distance=remaining,ttc=ttc,brake_on=(_last_servo_pulse_us is not None and _last_servo_pulse_us > SERVO_AEB_RELEASE_US) or manual_override,warning_on=bool(_warning_command),brake_level=0 if _last_servo_pulse_us is None else min(1,max(0,(_last_servo_pulse_us-SERVO_AEB_RELEASE_US)/(SERVO_AEB_FULL_US-SERVO_AEB_RELEASE_US))),manual_override=manual_override,pedal_percent=pedal_percent,time_log=times,speed_log=speeds,locked_initial_distance=initial,robot_z=initial-remaining if initial is not None and remaining is not None else 0)
             if not args.gui and now-last_terminal_status>=1.0:
                 print(f"[STATUS] {mode} {state} target={target*3.6:.1f}km/h RPM={_enc_rpm_smoothed:.1f} PWM={_arduino.last_pwm} pulses={ir[3] if ir else None} pedal={pedal_percent:.1f}% relay_cut={_relay_command} reference={reference} camera={live} | {message}", flush=True)
                 last_terminal_status=now
