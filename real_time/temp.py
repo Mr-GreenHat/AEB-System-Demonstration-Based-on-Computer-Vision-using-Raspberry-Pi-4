@@ -296,6 +296,8 @@ _drive_fault = None
 _main_heartbeat = 0.0
 DRIVE_POLL_S = 0.02
 MAIN_HEARTBEAT_LIMIT_S = 0.35
+DISPLAY_INTERVAL_S = 0.20
+COMPACT_W, COMPACT_H = 960, 540
 
 
 # ============================================================
@@ -579,7 +581,7 @@ def tick_rpm_controller():
     _rpm_pwm_actual=int(_rpm_output)
     # Recheck after calculation; never send nonzero PWM after a known stop/fault.
     if _drive_shutdown.is_set() or time.perf_counter()-_main_heartbeat > MAIN_HEARTBEAT_LIMIT_S:
-        raise RuntimeError("Main control loop stalled")
+        raise RuntimeError(f"Main control loop stalled: {(time.perf_counter()-_main_heartbeat)*1000:.1f} ms (limit {MAIN_HEARTBEAT_LIMIT_S*1000:.0f} ms)")
     if _relay_command is not False:
         return
     if telemetry_problem() or manual_override or _pedal_trip:
@@ -597,7 +599,7 @@ def drive_worker():
             if _rpm_target > 0 and not _drive_shutdown.is_set():
                 try:
                     if time.perf_counter()-_main_heartbeat > MAIN_HEARTBEAT_LIMIT_S:
-                        raise RuntimeError("Main control loop stalled")
+                        raise RuntimeError(f"Main control loop stalled: {(time.perf_counter()-_main_heartbeat)*1000:.1f} ms (limit {MAIN_HEARTBEAT_LIMIT_S*1000:.0f} ms)")
                     tick_rpm_controller()
                 except Exception as exc:
                     _drive_fault = str(exc)
@@ -1160,6 +1162,8 @@ def _draw_ego_animation(panel):
 
 
 def _exit_button_rect():
+    if DASHBOARD_MODE:
+        return 865, 500, 950, 532
     x1 = SCREEN_W - EXIT_BUTTON_W - EXIT_BUTTON_MARGIN
     y1 = EXIT_BUTTON_MARGIN
     x2 = SCREEN_W - EXIT_BUTTON_MARGIN
@@ -1184,24 +1188,56 @@ def _mouse_callback(event, x, y, flags, param):
 
 
 def _make_dashboard(cam_frame):
-    dash = np.zeros((SCREEN_H, SCREEN_W, 3), dtype=np.uint8)
-
-    cam_panel = _resize_letterbox(cam_frame, CAM_W, TOP_H)
-    dash[0:TOP_H, 0:CAM_W] = cam_panel
-
-    status_panel = np.zeros((TOP_H, STATUS_W, 3), dtype=np.uint8)
-    _draw_status_panel(status_panel)
-    dash[0:TOP_H, CAM_W:CAM_W + STATUS_W] = status_panel
-
-    graph_panel = np.zeros((BOTTOM_H, GRAPH_W, 3), dtype=np.uint8)
-    _draw_live_graph(graph_panel)
-    dash[TOP_H:SCREEN_H, 0:GRAPH_W] = graph_panel
-
-    ego_panel = np.zeros((BOTTOM_H, EGO_W, 3), dtype=np.uint8)
-    _draw_ego_animation(ego_panel)
-    dash[TOP_H:SCREEN_H, GRAPH_W:SCREEN_W] = ego_panel
-
-    _draw_exit_button(dash)
+    # Low-cost dashboard: fixed-size canvas and bounded graph history.
+    dash = np.zeros((COMPACT_H, COMPACT_W, 3), dtype=np.uint8)
+    dash[:310,:550] = _resize_letterbox(cam_frame,550,310)
+    state = _ds.get("state", "IDLE")
+    color = _status_color(state)
+    def label(x,y,value,scale=.53,col=(225,225,225)):
+        cv2.putText(dash,str(value),(x,y),cv2.FONT_HERSHEY_SIMPLEX,scale,col,1,cv2.LINE_AA)
+    label(565,25,state,.8,color)
+    label(565,51,_ds.get("heading", "")[:49],.37)
+    speed = _ds.get("current_speed",0)*3.6
+    target = _ds.get("manual_speed_mps",0)*3.6
+    gap = _ds.get("virtual_distance")
+    ttc = _ds.get("ttc",math.inf)
+    label(565,85,f"Speed: {speed:.2f} km/h | Target: {target:.0f}")
+    label(565,113,"Distance: " + (f"{gap:.2f} m" if gap is not None else "---"))
+    label(565,141,"TTC: " + (f"{ttc:.2f} s" if math.isfinite(ttc) else "---"))
+    label(565,169,f"Pedal: {_ds.get('pedal_percent',0):.1f}%")
+    label(565,197,"Warning: " + ("ON" if _ds.get("warning_on") else "OFF"))
+    brake=max(0,min(1,_ds.get("brake_level",0)))
+    label(565,225,f"Brake command: {brake*100:.0f}%")
+    cv2.rectangle(dash,(565,240),(930,257),(75,75,75),-1)
+    if brake: cv2.rectangle(dash,(565,240),(565+int(365*brake),257),(0,165,255),-1)
+    label(12,335,"Wheel speed (km/h) — last 15 s")
+    ts=np.asarray(_ds.get("time_log",[]),dtype=float)
+    vs=np.asarray(_ds.get("speed_log",[]),dtype=float)*3.6
+    if len(ts)>1:
+        mask=ts>=ts[-1]-15
+        ts,vs=ts[mask],vs[mask]
+        step=max(1,int(math.ceil(len(ts)/100)))
+        ts,vs=ts[::step],vs[::step]
+        top=max(1.,float(np.max(vs)),target)
+        xs=40+np.clip((ts-ts[0])/max(15.,ts[-1]-ts[0]),0,1)*500
+        ys=510-np.clip(vs/top,0,1)*150
+        pts=np.column_stack((xs,ys)).astype(np.int32)
+        cv2.polylines(dash,[pts],False,(0,220,80),2)
+        label(8,365,f"{top:.0f}",.4)
+    cv2.line(dash,(40,360),(40,510),(100,100,100),1)
+    cv2.line(dash,(40,510),(540,510),(100,100,100),1)
+    label(565,335,"Virtual approach")
+    cv2.line(dash,(580,410),(930,410),(100,100,100),2)
+    initial=_ds.get("locked_initial_distance")
+    z=_ds.get("robot_z",0.)
+    fraction=max(0,min(1,z/initial)) if initial and initial>0 else 0
+    x=580+int(310*fraction)
+    cv2.rectangle(dash,(x,380),(x+30,410),(0,200,0),-1)
+    if initial is not None: cv2.rectangle(dash,(915,380),(945,410),(0,0,200),-1)
+    label(565,463,"v speed | m mode | b brake",.48)
+    label(565,485,"i start | r reset | SPACE stop | q exit",.43)
+    cv2.rectangle(dash,(865,500),(950,532),(50,50,150),-1)
+    label(880,522,"EXIT",.55)
     return dash
 
 
@@ -1454,6 +1490,7 @@ def main():
     global _rec, _trial, manual_speed_mps, _pending_latency_t, _pedal_trip, _main_heartbeat
     if not _ON_RPI:
         raise RuntimeError("Physical Raspberry Pi required")
+    cv2.setNumThreads(1)  # avoid OpenCV parallel rendering competing with control
     _rec = ResearchRecorder()
     record("settings", kp=_RPM_KP, ki=_RPM_KI, kd=_RPM_KD, smooth_n=_RPM_SMOOTH_N, startup_pwm_per_s=SOFT_START_PWM_RATE, takeover_ratio=TAKEOVER_RATIO, pwm_rise_per_s=PWM_RISE_PER_SECOND, stable_tolerance=STABLE_TOLERANCE,
            wheel_circumference_m=WHEEL_CIRCUMFERENCE_M, ir_ppr=IR_PPR,
@@ -1478,6 +1515,9 @@ def main():
     last_zero_pulses = None
     drive_thread = None
     last_display = 0.0
+    previous_loop = 0.0
+    previous_render_ms = 0.0
+    previous_gui_ms = 0.0
     vision = None
     setup_done = False
     times, speeds = [], []
@@ -1511,6 +1551,13 @@ def main():
         while True:
             now = time.perf_counter()
             _main_heartbeat = now
+            if previous_loop:
+                gap_ms=(now-previous_loop)*1000
+                record("loop_timing", gap_ms=gap_ms, previous_render_ms=previous_render_ms, previous_gui_ms=previous_gui_ms, state=state)
+                if gap_ms>200 and active:
+                    print(f"[TIMING] loop={gap_ms:.1f}ms render={previous_render_ms:.1f}ms GUI={previous_gui_ms:.1f}ms", flush=True)
+            previous_loop=now
+            previous_render_ms=0.0
             if _drive_fault and state != "FAULT": abort(_drive_fault)
             if _rec.error: raise RuntimeError("Research logging failed: "+_rec.error)
             refresh_manual_override_from_telemetry()
@@ -1542,7 +1589,9 @@ def main():
                     held = now-pressed_at[i]; pressed_at[i] = None
                     if held >= 0.05:
                         actions.append(("speed","start","reset")[i] if held<2 else ("strength","start","mode")[i])
+            gui_start=time.perf_counter()
             key = cv2.waitKey(1)&255
+            previous_gui_ms=(time.perf_counter()-gui_start)*1000
             if key == ord('q') or _exit_requested: break
             keys = {ord('v'):"speed",ord('b'):"strength",ord('i'):"start",ord('r'):"reset",ord('m'):"mode",32:"abort"}
             if key in keys: actions.append(keys[key])
@@ -1664,13 +1713,16 @@ def main():
             times.append(now-_rec.start); speeds.append(speed if fresh else 0.0)
             times=times[-1000:]; speeds=speeds[-1000:]
             _ds.update(state=state,heading=f"{mode} | {strength if mode=='BRAKE' else 'AUTO'} | {message}"[:75],current_speed=speed if fresh else 0,manual_speed_mps=target,virtual_distance=remaining,ttc=ttc,brake_on=state in ("PARTIAL","EMERGENCY","MANUAL","STOP","FAULT") or manual_override,warning_on=bool(_warning_command),brake_level=0 if _last_servo_pulse_us is None else min(1,max(0,(1600-_last_servo_pulse_us)/200)),manual_override=manual_override,pedal_percent=pedal_percent,time_log=times,speed_log=speeds,locked_initial_distance=initial,robot_z=initial-remaining if initial is not None and remaining is not None else 0)
-            if frame is None: frame=np.zeros((480,640,3),np.uint8)
-            frame=frame.copy()
-            cv2.putText(frame,f"{mode} {state} | Trial {_trial} | {message}",(10,30),cv2.FONT_HERSHEY_SIMPLEX,.55,(255,255,255),2)
-            if state=="INIT": cv2.putText(frame,f"Tape reference: {reference or '(optional)'} m",(10,60),cv2.FONT_HERSHEY_SIMPLEX,.6,(255,255,255),2)
-            if now-last_display >= 0.10:
+            if now-last_display >= DISPLAY_INTERVAL_S:
+                render_start=time.perf_counter()
+                if frame is None: frame=np.zeros((480,640,3),np.uint8)
+                # Resize before drawing overlays; avoid copying the full camera frame each loop.
+                frame=_resize_letterbox(frame,550,310)
+                cv2.putText(frame,f"{mode} {state} | Trial {_trial}",(10,24),cv2.FONT_HERSHEY_SIMPLEX,.5,(255,255,255),1)
+                if state=="INIT": cv2.putText(frame,f"Tape reference: {reference or '(optional)'} m",(10,48),cv2.FONT_HERSHEY_SIMPLEX,.5,(255,255,255),1)
                 _show(frame,np.zeros((WORLD_HEIGHT,WORLD_WIDTH,3),np.uint8))
-                last_display = now
+                previous_render_ms=(time.perf_counter()-render_start)*1000
+                last_display=now
             time.sleep(.01)
     except KeyboardInterrupt: pass
     finally:
