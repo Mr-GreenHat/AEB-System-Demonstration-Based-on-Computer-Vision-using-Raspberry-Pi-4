@@ -330,8 +330,8 @@ class ArduinoLink:
             self.ser = serial.Serial(
                 port=port,
                 baudrate=self.baud,
-                timeout=ARDUINO_TIMEOUT_SEC,
-                write_timeout=ARDUINO_TIMEOUT_SEC,
+                timeout=0.02,
+                write_timeout=0.2,
                 exclusive=True,
             )
 
