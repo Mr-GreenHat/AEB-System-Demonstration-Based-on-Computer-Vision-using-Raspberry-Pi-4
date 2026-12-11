@@ -485,6 +485,8 @@ class ArduinoLink:
         ir_rpm, ir_speed_mps, ir_pulse_count = rpm, speed, pulses
         last_telemetry_time = last_ir_telemetry_time = _rpm_last_enc_t = t
         record("ir", rpm=rpm, speed_mps=speed, pulses=pulses, sample_time_s=t-_rec.start if _rec else None)
+        if speed*3.6 > MAX_TEST_KMH*1.25:
+            print(f"[IR OVERSPEED] raw={rpm:.2f} RPM speed={speed*3.6:.2f} km/h pulses={pulses} PWM={self.last_pwm} relay_cut={_relay_command}", flush=True)
         record("pedal", percent=pct, pressed=pressed, adc=adc, voltage=voltage, valid=valid)
         # Publish one coherent sample last. No second/independent encoder is claimed.
         _raw_ir = (t, rpm, speed, pulses, pct, bool(pressed), bool(valid), _enc_rpm_smoothed)
@@ -1435,7 +1437,8 @@ IR_PPR = 48
 STALE_S = 0.5
 STOP_HOLD_S = 1.0
 STABLE_HOLD_S = 3.0
-MAX_TEST_KMH = 20  # change to 30 ONLY after verifying ratings, guards and cutoff
+MAX_TEST_KMH = 20  # selectable test speed limit; --enable-30 enables 30
+ABSOLUTE_SPEED_LIMIT_KMH = 100.0  # operator-reported rig rating; never multiply by a margin
 
 
 STABLE_TOLERANCE = 0.05  # actual measured speed; no target substitution
@@ -1451,7 +1454,7 @@ def telemetry_problem(sample=None):
     if not 0 <= age <= STALE_S:
         return f"Stale Arduino telemetry: {age:.3f}s (limit {STALE_S}s)"
     if not r[6]: return f"Pedal invalid: ADC={pedal_adc}; check A0 wiring"
-    if not 0 <= r[2] <= MAX_TEST_KMH/3.6*1.25:
+    if not 0 <= r[2] <= ABSOLUTE_SPEED_LIMIT_KMH/3.6:
         return f"Wheel speed outside limit: {r[2]*3.6:.2f} km/h"
     return None
 
@@ -1524,7 +1527,7 @@ def main():
     record("settings", kp=_RPM_KP, ki=_RPM_KI, kd=_RPM_KD, smooth_n=_RPM_SMOOTH_N, startup_pwm_per_s=SOFT_START_PWM_RATE, takeover_ratio=TAKEOVER_RATIO, pwm_rise_per_s=PWM_RISE_PER_SECOND, stable_tolerance=STABLE_TOLERANCE, trigger_tolerance=TRIGGER_TOLERANCE,
            wheel_circumference_m=WHEEL_CIRCUMFERENCE_M, ir_ppr=IR_PPR,
            safe_ttc=SAFE_TTC, fcw_ttc=FCW_TTC, partial_ttc=PARTIAL_TTC,
-           max_test_kmh=MAX_TEST_KMH, stable_hold_s=STABLE_HOLD_S, stop_hold_s=STOP_HOLD_S,
+           max_test_kmh=MAX_TEST_KMH, absolute_speed_limit_kmh=ABSOLUTE_SPEED_LIMIT_KMH, stable_hold_s=STABLE_HOLD_S, stop_hold_s=STOP_HOLD_S,
            servo_release_us=SERVO_AEB_RELEASE_US, servo_partial_us=SERVO_AEB_PARTIAL_US, servo_full_us=SERVO_AEB_FULL_US, manual_pedal_start_pct=MANUAL_PEDAL_START_PCT)
     mode, state, strength = ("BRAKE" if args.no_vision and not args.manual_distance else "AEB"), "IDLE", "PARTIAL"
     presets = [k for k in (10,20,30) if k <= MAX_TEST_KMH]
@@ -1689,7 +1692,10 @@ def main():
                     message="Select speed; START to arm"; continue
                 if state == "IDLE" and not active:
                     if action == "speed": idx=(idx+1)%len(presets); target=presets[idx]/3.6
-                    elif action == "strength" and mode=="BRAKE": strength="EMERGENCY" if strength=="PARTIAL" else "PARTIAL"
+                    elif action == "strength" and mode=="BRAKE":
+                        strength="EMERGENCY" if strength=="PARTIAL" else "PARTIAL"
+                        selected_us = SERVO_AEB_PARTIAL_US if strength=="PARTIAL" else SERVO_AEB_FULL_US
+                        print(f"[SELECT] Brake: {'PARTIAL' if strength=='PARTIAL' else 'FULL (EMERGENCY)'} | {selected_us} us", flush=True)
                     elif action == "start":
                         if not stopped or manual_override: message=telemetry_issue or ("Release pedal" if manual_override else "Wait for stationary wheel"); continue
                         if mode=="AEB": state="INIT"; reference=""; message="Type virtual distance (m), START to confirm" if args.manual_distance else "Type reference distance (m), START to confirm"
@@ -1815,7 +1821,7 @@ def main():
             times=times[-1000:]; speeds=speeds[-1000:]
             _ds.update(state=state,heading=f"{mode} | {strength if mode=='BRAKE' else 'AUTO'} | {message}"[:75],current_speed=speed if fresh else 0,manual_speed_mps=target,virtual_distance=remaining,ttc=ttc,brake_on=(_last_servo_pulse_us is not None and _last_servo_pulse_us > SERVO_AEB_RELEASE_US) or manual_override,warning_on=bool(_warning_command),brake_level=0 if _last_servo_pulse_us is None else min(1,max(0,(_last_servo_pulse_us-SERVO_AEB_RELEASE_US)/(SERVO_AEB_FULL_US-SERVO_AEB_RELEASE_US))),manual_override=manual_override,pedal_percent=pedal_percent,time_log=times,speed_log=speeds,locked_initial_distance=initial,robot_z=initial-remaining if initial is not None and remaining is not None else 0)
             if not args.gui and now-last_terminal_status>=1.0:
-                print(f"[STATUS] {mode} {state} target={target*3.6:.1f}km/h RPM={_enc_rpm_smoothed:.1f} PWM={_arduino.last_pwm} pulses={ir[3] if ir else None} pedal={pedal_percent:.1f}% relay_cut={_relay_command} reference={reference} camera={live} | {message}", flush=True)
+                print(f"[STATUS] {mode} {state} trial={_trial} brake={strength if mode=='BRAKE' else ('MANUAL' if mode=='PEDAL' else 'AUTO')} servo={_last_servo_pulse_us}us target={target*3.6:.1f}km/h RPM={_enc_rpm_smoothed:.1f} PWM={_arduino.last_pwm} pulses={ir[3] if ir else None} pedal={pedal_percent:.1f}% relay_cut={_relay_command} reference={reference} camera={live} | {message}", flush=True)
                 last_terminal_status=now
             if args.gui and now-last_display >= DISPLAY_INTERVAL_S:
                 render_start=time.perf_counter()
