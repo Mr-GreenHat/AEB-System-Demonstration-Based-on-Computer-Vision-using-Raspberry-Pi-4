@@ -297,8 +297,10 @@ _drive_shutdown = threading.Event()
 _drive_fault = None
 _main_heartbeat = 0.0
 DRIVE_POLL_S = 0.02
-MAIN_HEARTBEAT_LIMIT_S = 0.35
-DISPLAY_INTERVAL_S = 0.20
+MAIN_HEARTBEAT_LIMIT_S = 1.0  # GUI/main-loop deadline; not the Arduino watchdog
+DISPLAY_INTERVAL_S = 0.33
+GUI_POLL_INTERVAL_S = 0.05
+SHUTDOWN_CONFIRM_S = 30.0
 COMPACT_W, COMPACT_H = 960, 540
 
 
@@ -891,6 +893,8 @@ def _vision_worker():
             t_start = time.perf_counter()
 
         dist = _get_closest_live_distance(tracks)
+        if not _vis.running:
+            break
         record("vision", distance_m=dist, track_count=len(tracks))
 
         with _vis.lock:
@@ -1538,6 +1542,9 @@ def main():
     completed_stop_pulses = None
     drive_thread = None
     last_display = 0.0
+    last_gui_poll = 0.0
+    gui_created = False
+    gui_rendered = False
     previous_loop = 0.0
     previous_render_ms = 0.0
     previous_gui_ms = 0.0
@@ -1572,6 +1579,7 @@ def main():
             print("[VISION] Disabled. BRAKE and PEDAL modes only; no camera-based AEB.", flush=True)
         if args.gui:
             cv2.namedWindow("AEB System", cv2.WINDOW_NORMAL)
+            gui_created = True
             cv2.setWindowProperty("AEB System", cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
             cv2.setMouseCallback("AEB System", _mouse_callback)
         else:
@@ -1624,7 +1632,17 @@ def main():
                         actions.append(("speed","start","reset")[i] if held<2 else ("strength","start","mode")[i])
             gui_start=time.perf_counter()
             if args.gui:
-                key = cv2.waitKey(1)&255
+                key = 255
+                if now-last_gui_poll >= GUI_POLL_INTERVAL_S:
+                    last_gui_poll = now
+                    try:
+                        key = cv2.waitKey(1)&255
+                        if gui_rendered and cv2.getWindowProperty("AEB System", cv2.WND_PROP_VISIBLE) < 1:
+                            print("[GUI] Window closed; shutting down.", flush=True)
+                            break
+                    except cv2.error as exc:
+                        print(f"[GUI] Window unavailable: {exc}; shutting down.", flush=True)
+                        break
             else:
                 key = 255
                 if select.select([sys.stdin], [], [], 0)[0]:
@@ -1796,80 +1814,110 @@ def main():
                 frame=_resize_letterbox(frame,550,310)
                 cv2.putText(frame,f"{mode} {state} | Trial {_trial}",(10,24),cv2.FONT_HERSHEY_SIMPLEX,.5,(255,255,255),1)
                 if state=="INIT": cv2.putText(frame,f"Tape reference: {reference or '(optional)'} m",(10,48),cv2.FONT_HERSHEY_SIMPLEX,.5,(255,255,255),1)
-                _show(frame,np.zeros((WORLD_HEIGHT,WORLD_WIDTH,3),np.uint8))
+                if _exit_requested:
+                    break
+                try:
+                    if gui_rendered and cv2.getWindowProperty("AEB System", cv2.WND_PROP_VISIBLE) < 1:
+                        break
+                    _show(frame,np.zeros((WORLD_HEIGHT,WORLD_WIDTH,3),np.uint8))
+                    gui_rendered = True
+                except cv2.error as exc:
+                    print(f"[GUI] Display closed or failed: {exc}", flush=True)
+                    break
                 previous_render_ms=(time.perf_counter()-render_start)*1000
                 last_display=now
             time.sleep(.01)
-    except KeyboardInterrupt: pass
+    except KeyboardInterrupt:
+        print("\n[SHUTDOWN] Ctrl+C received.", flush=True)
     finally:
         _drive_shutdown.set()
-        if setup_done:
-            try: safe_hold()
-            except Exception: pass
-        if active: event("ABORT","Program exit")
-        _vis.running=False
-        if drive_thread is not None: drive_thread.join()
-        # Keep serial telemetry alive until the wheel is stationary.
-        # Never release on missing telemetry or an unconfirmed power cut.
+        _vis.running = False
+        # First remove propulsion; GUI cleanup must not precede the stop.
         if setup_done:
             try:
                 set_relay_output(True)
-                deadline = time.monotonic() + 20.0
-                zero_start = None
-                last_sample = None
-                last_pulses = None
-                released = False
-                print("[SHUTDOWN] Waiting for stationary wheel; isolate motor supply.", flush=True)
-                while time.monotonic() < deadline:
-                    sample = _raw_ir
-                    now = time.perf_counter()
-                    if (sample is None or not _arduino.connected or _arduino_fault
-                            or not 0 <= now-sample[0] <= STALE_S
-                            or not sample[6] or sample[5] or _relay_command is not True):
-                        zero_start = None
-                        last_pulses = None
-                    elif sample[0] != last_sample:
-                        if sample[1] == 0 and sample[3] == last_pulses:
-                            if zero_start is None:
-                                zero_start = sample[0]
-                            if sample[0]-zero_start >= STOP_HOLD_S:
-                                # Require independent physical isolation before release.
-                                print("[SHUTDOWN] Wheel stationary. Physically isolate motor supply before releasing brake.", flush=True)
-                                # Restore terminal so the operator can confirm isolation.
-                                if terminal_state is not None:
-                                    termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, terminal_state)
-                                if sys.stdin.isatty() and input("Motor supply physically isolated? Type YES: ").strip() == "YES":
-                                    sample = _raw_ir
-                                    if (sample is not None and _arduino.connected and not _arduino_fault
-                                            and 0 <= time.perf_counter()-sample[0] <= STALE_S
-                                            and sample[1] == 0 and sample[3] == last_pulses
-                                            and sample[6] and not sample[5] and _relay_command is True):
-                                        if not _USE_PIGPIO:
-                                            print("[SHUTDOWN] Release PWM persistence requires pigpio; brake held.", flush=True)
-                                        else:
-                                            set_servo_us(SERVO_AEB_RELEASE_US)
-                                            time.sleep(1.5)
-                                            released = True
-                                            print(f"[SHUTDOWN] Released to {SERVO_AEB_RELEASE_US} us; PWM remains active.", flush=True)
-                                break
-                        else:
+                safe_hold()
+            except Exception as exc:
+                print(f"[SHUTDOWN] Stop/hold error: {exc}", flush=True)
+        if active:
+            event("ABORT", "Program exit")
+        if drive_thread is not None:
+            drive_thread.join(timeout=2.0)
+        # Close the GUI BEFORE any terminal confirmation or plot generation.
+        if gui_created:
+            try:
+                cv2.destroyAllWindows()
+            except cv2.error as exc:
+                print(f"[GUI] Cleanup: {exc}", flush=True)
+        if terminal_state is not None:
+            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, terminal_state)
+        if setup_done:
+            released = False
+            try:
+                if drive_thread is not None and drive_thread.is_alive():
+                    raise RuntimeError("Motor-control thread did not stop")
+                set_relay_output(True)
+                print("[SHUTDOWN] Isolate motor supply physically. Type YES in the terminal to permit release to 500 us.", flush=True)
+                confirmed = False
+                if sys.stdin.isatty():
+                    if select.select([sys.stdin], [], [], SHUTDOWN_CONFIRM_S)[0]:
+                        confirmed = sys.stdin.readline().strip().upper() == "YES"
+                if not confirmed:
+                    print("[SHUTDOWN] Isolation not confirmed; brake held.", flush=True)
+                elif not _USE_PIGPIO:
+                    print("[SHUTDOWN] Persistent release requires pigpio; brake held.", flush=True)
+                else:
+                    # Require NEW stationary samples after isolation confirmation.
+                    deadline = time.monotonic() + 20.0
+                    zero_start = None
+                    last_sample = time.perf_counter()
+                    last_pulses = None
+                    print("[SHUTDOWN] Checking stationary wheel and released pedal...", flush=True)
+                    while time.monotonic() < deadline:
+                        sample = _raw_ir
+                        now = time.perf_counter()
+                        if (sample is None or not _arduino.connected or _arduino_fault
+                                or not 0 <= now-sample[0] <= STALE_S
+                                or not sample[6] or sample[5] or _relay_command is not True):
                             zero_start = None
-                        last_pulses = sample[3]
-                        last_sample = sample[0]
-                    time.sleep(0.02)
-                if not released:
-                    print("[SHUTDOWN] Release not confirmed; brake held. Keep motor supply isolated.", flush=True)
+                            last_pulses = None
+                        elif sample[0] > last_sample:
+                            if sample[1] == 0 and sample[3] == last_pulses:
+                                if zero_start is None:
+                                    zero_start = sample[0]
+                                if sample[0]-zero_start >= STOP_HOLD_S:
+                                    set_servo_us(SERVO_AEB_RELEASE_US)
+                                    # Verify the commanded pulse at the pigpio backend.
+                                    if _pigpio_pi.get_servo_pulsewidth(PIN_SERVO) != SERVO_AEB_RELEASE_US:
+                                        raise RuntimeError("Release pulse readback mismatch")
+                                    time.sleep(1.5)
+                                    released = True
+                                    set_warning_output(False)
+                                    print("[SHUTDOWN] Released to 500 us; PWM remains active.", flush=True)
+                                    break
+                            else:
+                                zero_start = None
+                            last_pulses = sample[3]
+                            last_sample = sample[0]
+                        time.sleep(0.02)
+                    if not released:
+                        print("[SHUTDOWN] Stationary/pedal confirmation failed; brake held.", flush=True)
             except (Exception, KeyboardInterrupt) as exc:
                 print(f"[SHUTDOWN] Release cancelled: {exc}", flush=True)
+            if not released:
+                try:
+                    set_servo_us(SERVO_AEB_FULL_US)
+                except Exception as exc:
+                    print(f"[SHUTDOWN] Brake hold failed: {exc}", flush=True)
         _arduino.close()
-        if terminal_state is not None: termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, terminal_state)
-        if args.gui: cv2.destroyAllWindows()
-        # Keep relay cut commanded; GPIO/power loss is NOT a safety interlock.
-        # Operator must isolate drive supply before exiting or restarting.
-        if vision: vision.join(timeout=1)
+        if vision:
+            vision.join(timeout=1)
+        # Leave pigpiod and relay output active; never GPIO.cleanup() here.
         _rec.close()
-        try: export_trial_plots(_rec.folder)
-        except Exception as exc: print("[PLOT] Failed:", exc, flush=True)
+        try:
+            export_trial_plots(_rec.folder)
+        except Exception as exc:
+            print("[PLOT] Failed:", exc, flush=True)
 
 if __name__ == "__main__":
     main()
