@@ -16,6 +16,7 @@ import threading
 import serial
 import serial.tools.list_ports
 import sys
+import argparse, select, termios, tty
 from pathlib import Path
 import matplotlib
 matplotlib.use("Agg")   # non-interactive backend — no Qt/xcb needed
@@ -295,7 +296,7 @@ _drive_shutdown = threading.Event()
 _drive_fault = None
 _main_heartbeat = 0.0
 DRIVE_POLL_S = 0.02
-MAIN_HEARTBEAT_LIMIT_S = 1.0
+MAIN_HEARTBEAT_LIMIT_S = 0.35
 DISPLAY_INTERVAL_S = 0.20
 COMPACT_W, COMPACT_H = 960, 540
 
@@ -392,18 +393,14 @@ class ArduinoLink:
         pwm = int(np.clip(pwm, 0, 255))
         direction = 1 if int(direction) else 0
 
-        # Avoid spamming identical serial commands every 20 ms.
-        now = time.perf_counter()
-        unchanged = (pwm == self.last_pwm and direction == self.last_dir)
-        if unchanged and (now - self.last_send_time) < 0.10:
-            return True
+        # Match the working motor test: one write per fresh telemetry sample.
 
         ok = self.send_line(f"M {pwm} {direction}")
 
         if ok:
             self.last_pwm = pwm
             self.last_dir = direction
-            self.last_send_time = now
+            self.last_send_time = time.perf_counter()
 
         return ok
 
@@ -526,6 +523,11 @@ def _set_drive_speed_locked(speed_mps: float):
         stop_drive_motor(); raise RuntimeError("Cannot initiate drive: invalid telemetry or pedal")
     target = speed_mps*60/WHEEL_CIRCUMFERENCE_M
     if abs(target-_rpm_target)<0.01: return
+    # Explicit zero/STOP before energizing relay, as in the standalone test.
+    if not _arduino.send_line("STOP") or not _arduino.set_motor(0, 1):
+        raise RuntimeError("Startup zero command failed")
+    if not telemetry_ok() or manual_override or _pedal_trip:
+        raise RuntimeError("Drive permission changed during startup")
     _rpm_target=target; _rpm_phase="SOFT_START"; _rpm_output=0.; _rpm_pwm_actual=0
     _rpm_i=_rpm_p=0.; _rpm_ready=0
     _rpm_started=_rpm_last_step=time.perf_counter(); _rpm_prev_enc_t=_rpm_last_enc_t
@@ -557,6 +559,7 @@ def tick_rpm_controller():
         return  # main state machine handles manual braking
     now=time.perf_counter()
     if now-_rpm_started<BRAKE_RELEASE_SETTLE_S: return
+    if _relay_command is not False: return
     if sample[0]<=_rpm_prev_enc_t: return  # no nonzero keepalive without fresh data
     _rpm_prev_enc_t=sample[0]
     dt=max(0.,min(.1,now-_rpm_last_step)); _rpm_last_step=now
@@ -589,6 +592,7 @@ def tick_rpm_controller():
         _stop_drive_locked()
         raise RuntimeError("Drive permission changed before motor write")
     if not _arduino.set_motor(_rpm_pwm_actual,1): raise RuntimeError("Motor command failed")
+    record("startup_trace", phase=_rpm_phase, elapsed_s=now-_rpm_started, pwm=_rpm_pwm_actual, pulses=sample[3], raw_rpm=sample[1], filtered_rpm=rpm, pedal_pct=sample[4], relay_cut_command=_relay_command)
     record("motor_control", phase=_rpm_phase, target_rpm=_rpm_target, rpm=rpm, error_rpm=error, pwm=_rpm_pwm_actual, p=_rpm_p, i=_rpm_i, d=0.)
 
 
@@ -1490,6 +1494,13 @@ def main():
     global _rec, _trial, manual_speed_mps, _pending_latency_t, _pedal_trip, _main_heartbeat
     if not _ON_RPI:
         raise RuntimeError("Physical Raspberry Pi required")
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--gui", action="store_true", help="Enable optional OpenCV dashboard; may cause loop timing faults")
+    args=parser.parse_args()
+    if not args.gui and not sys.stdin.isatty():
+        raise RuntimeError("Run in an interactive terminal, or use --gui")
+    terminal_state=None
+    last_terminal_status=0.0
     cv2.setNumThreads(1)  # avoid OpenCV parallel rendering competing with control
     _rec = ResearchRecorder()
     record("settings", kp=_RPM_KP, ki=_RPM_KI, kd=_RPM_KD, smooth_n=_RPM_SMOOTH_N, startup_pwm_per_s=SOFT_START_PWM_RATE, takeover_ratio=TAKEOVER_RATIO, pwm_rise_per_s=PWM_RISE_PER_SECOND, stable_tolerance=STABLE_TOLERANCE,
@@ -1542,9 +1553,14 @@ def main():
         set_relay_output(True)
         if not _arduino.connect(): raise RuntimeError("Arduino connection failed")
         vision = threading.Thread(target=_vision_worker, daemon=True); vision.start()
-        cv2.namedWindow("AEB System", cv2.WINDOW_NORMAL)
-        cv2.setWindowProperty("AEB System", cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
-        cv2.setMouseCallback("AEB System", _mouse_callback)
+        if args.gui:
+            cv2.namedWindow("AEB System", cv2.WINDOW_NORMAL)
+            cv2.setWindowProperty("AEB System", cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+            cv2.setMouseCallback("AEB System", _mouse_callback)
+        else:
+            terminal_state=termios.tcgetattr(sys.stdin.fileno())
+            tty.setcbreak(sys.stdin.fileno())
+            print("Terminal mode: v speed, m mode, b strength, i start, r reset, SPACE stop, q quit. Type distance in INIT.", flush=True)
         _main_heartbeat = time.perf_counter()
         drive_thread = threading.Thread(target=drive_worker, name="motor-control", daemon=True)
         drive_thread.start()
@@ -1590,7 +1606,13 @@ def main():
                     if held >= 0.05:
                         actions.append(("speed","start","reset")[i] if held<2 else ("strength","start","mode")[i])
             gui_start=time.perf_counter()
-            key = cv2.waitKey(1)&255
+            if args.gui:
+                key = cv2.waitKey(1)&255
+            else:
+                key = 255
+                if select.select([sys.stdin], [], [], 0)[0]:
+                    ch = sys.stdin.read(1)
+                    if ch: key=ord(ch)
             previous_gui_ms=(time.perf_counter()-gui_start)*1000
             if key == ord('q') or _exit_requested: break
             keys = {ord('v'):"speed",ord('b'):"strength",ord('i'):"start",ord('r'):"reset",ord('m'):"mode",32:"abort"}
@@ -1713,7 +1735,10 @@ def main():
             times.append(now-_rec.start); speeds.append(speed if fresh else 0.0)
             times=times[-1000:]; speeds=speeds[-1000:]
             _ds.update(state=state,heading=f"{mode} | {strength if mode=='BRAKE' else 'AUTO'} | {message}"[:75],current_speed=speed if fresh else 0,manual_speed_mps=target,virtual_distance=remaining,ttc=ttc,brake_on=state in ("PARTIAL","EMERGENCY","MANUAL","STOP","FAULT") or manual_override,warning_on=bool(_warning_command),brake_level=0 if _last_servo_pulse_us is None else min(1,max(0,(1600-_last_servo_pulse_us)/200)),manual_override=manual_override,pedal_percent=pedal_percent,time_log=times,speed_log=speeds,locked_initial_distance=initial,robot_z=initial-remaining if initial is not None and remaining is not None else 0)
-            if now-last_display >= DISPLAY_INTERVAL_S:
+            if not args.gui and now-last_terminal_status>=1.0:
+                print(f"[STATUS] {mode} {state} target={target*3.6:.1f}km/h RPM={_enc_rpm_smoothed:.1f} PWM={_arduino.last_pwm} pulses={ir[3] if ir else None} pedal={pedal_percent:.1f}% relay_cut={_relay_command} reference={reference} camera={live} | {message}", flush=True)
+                last_terminal_status=now
+            if args.gui and now-last_display >= DISPLAY_INTERVAL_S:
                 render_start=time.perf_counter()
                 if frame is None: frame=np.zeros((480,640,3),np.uint8)
                 # Resize before drawing overlays; avoid copying the full camera frame each loop.
@@ -1734,7 +1759,8 @@ def main():
         _vis.running=False
         if drive_thread is not None: drive_thread.join()
         _arduino.close()
-        cv2.destroyAllWindows()
+        if terminal_state is not None: termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, terminal_state)
+        if args.gui: cv2.destroyAllWindows()
         # Keep relay cut commanded; GPIO/power loss is NOT a safety interlock.
         # Operator must isolate drive supply before exiting or restarting.
         if vision: vision.join(timeout=1)
