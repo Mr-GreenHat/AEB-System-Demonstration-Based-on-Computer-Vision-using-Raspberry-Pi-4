@@ -1433,7 +1433,7 @@ IR_PPR = 48
 STALE_S = 0.5
 STOP_HOLD_S = 1.0
 STABLE_HOLD_S = 3.0
-MAX_TEST_KMH = 20  # change to 30 ONLY after verifying ratings, guards and cutoff
+MAX_TEST_KMH = 30  # change to 30 ONLY after verifying ratings, guards and cutoff
 
 
 STABLE_TOLERANCE = 0.05  # actual measured speed; no target substitution
