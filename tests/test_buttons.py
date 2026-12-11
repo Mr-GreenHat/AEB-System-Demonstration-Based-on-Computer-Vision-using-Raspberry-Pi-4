@@ -1,8 +1,8 @@
 import RPi.GPIO as GPIO
 import time
 
-PIN_BTN1 = 5
-PIN_BTN2 = 6
+PIN_BTN1 = 6
+PIN_BTN2 = 5
 PIN_BTN3 = 25
 
 GPIO.setwarnings(False)
