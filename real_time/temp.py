@@ -1425,7 +1425,7 @@ def plot_results(time_log, distance_log, speed_log, ttc_log, travel_log, stop_re
 # Research mode state machine. Stationary guarded test rig only.
 # IR pulses per wheel revolution must match firmware and physical disc.
 IR_PPR = 48
-STALE_S = 0.5
+STALE_S = 1.0
 STOP_HOLD_S = 1.0
 STABLE_HOLD_S = 3.0
 MAX_TEST_KMH = 20  # change to 30 ONLY after verifying ratings, guards and cutoff
