@@ -1,14 +1,19 @@
 
 """
-Servo brake test — 40 to 60 degrees.
-
-Physical servo angle:
-    40 degrees = Release / relative 0 degrees
-    55 degrees = Partial brake
-    60 degrees = Full brake
+AEB Servo Brake Calibration Test
+Fixed absolute PWM pulse-width control.
 
 GPIO 18 via pigpio.
-Fallback: RPi.GPIO software PWM.
+
+Keys:
+    0 / r : Release brake
+    1     : 25% travel
+    2     : 50% travel
+    3 / z : Partial brake
+    4 / f : Full brake
+    + / u : Increase braking
+    - / d : Decrease braking
+    q     : Release and quit
 """
 
 import sys
@@ -16,179 +21,245 @@ import tty
 import termios
 import select
 import time
+import pigpio
+
+# ==========================================
+# CONFIGURATION
+# ==========================================
 
 PIN_SERVO = 18
 
-# Original servo calibration
-RELEASE_US = 2000
+# Fixed absolute pulse-width commands
+RELEASE_US = 1300
+PARTIAL_US = 1100
 FULL_US = 1000
-CALIBRATION_MAX_DEG = 100
 
-# New brake positions
-MIN_DEG = 40
-PARTIAL_DEG = 55
-MAX_DEG = 60
-STEP_DEG = 5
+# Manual adjustment
+STEP_US = 25
 
-try:
-    import pigpio
+# Original calibration limits
+SAFE_MIN_US = 1000
+SAFE_MAX_US = 2000
 
-    pi = pigpio.pi()
+# Startup settling time
+STARTUP_DELAY = 1.5
 
-    if not pi.connected:
+# ==========================================
+# VALIDATION
+# ==========================================
+
+if not (
+    SAFE_MIN_US <= FULL_US
+    < PARTIAL_US
+    < RELEASE_US <= SAFE_MAX_US
+):
+    raise ValueError("Invalid servo calibration")
+
+# ==========================================
+# PIGPIO INITIALIZATION
+# ==========================================
+
+pi = pigpio.pi()
+
+if not pi.connected:
+    sys.exit(
+        "pigpio connection failed.\n"
+        "Start it using: sudo pigpiod"
+    )
+
+print(f"[SERVO] pigpio connected on GPIO {PIN_SERVO}")
+
+# ==========================================
+# SERVO FUNCTIONS
+# ==========================================
+
+def set_pulse(us):
+
+    us = int(us)
+
+    # Prevent movement outside operating range
+    us = max(FULL_US, min(us, RELEASE_US))
+
+    result = pi.set_servo_pulsewidth(
+        PIN_SERVO, us
+    )
+
+    if result != 0:
         raise RuntimeError(
-            "pigpiod not running — start with: sudo pigpiod"
+            f"Servo command failed: {result}"
         )
 
-    USE_PIGPIO = True
-    print(f"[SERVO] pigpio connected. GPIO {PIN_SERVO}")
-
-except Exception as e:
-    print(f"[SERVO] pigpio unavailable ({e})")
-    print("[SERVO] Using RPi.GPIO software PWM")
-
-    import RPi.GPIO as GPIO
-
-    GPIO.setmode(GPIO.BCM)
-    GPIO.setwarnings(False)
-    GPIO.setup(PIN_SERVO, GPIO.OUT)
-
-    pwm_sw = GPIO.PWM(PIN_SERVO, 50)
-    pwm_sw.start(1600 / 20000.0 * 100.0)
-
-    pi = None
-    USE_PIGPIO = False
+    return us
 
 
-def deg_to_us(deg: float) -> int:
-    # Prevent movement outside the brake operating range
-    deg = max(MIN_DEG, min(float(deg), MAX_DEG))
+def percent_to_us(percent):
+
+    percent = max(0, min(percent, 100))
 
     return int(
         RELEASE_US
-        + (deg / CALIBRATION_MAX_DEG)
+        + (percent / 100.0)
         * (FULL_US - RELEASE_US)
     )
 
 
-def set_pulse(us: int):
-    if USE_PIGPIO:
-        pi.set_servo_pulsewidth(PIN_SERVO, us)
-    else:
-        pwm_sw.ChangeDutyCycle(us / 20000.0 * 100.0)
+def status(us):
 
+    ratio = (
+        (RELEASE_US - us)
+        / (RELEASE_US - FULL_US)
+    )
 
-def status(deg: int) -> str:
-
-    relative_deg = deg - MIN_DEG
-    ratio = relative_deg / (MAX_DEG - MIN_DEG)
-
+    percent = ratio * 100
     bar = int(ratio * 30)
-    us = deg_to_us(deg)
 
-    if deg == MIN_DEG:
+    if us == RELEASE_US:
         mode = "RELEASE"
-    elif deg == PARTIAL_DEG:
+
+    elif us == PARTIAL_US:
         mode = "PARTIAL BRAKE"
-    elif deg == MAX_DEG:
+
+    elif us == FULL_US:
         mode = "FULL BRAKE"
+
     else:
-        mode = "INCREMENTAL BRAKE"
+        mode = "MANUAL BRAKE"
 
     return (
-        f"\rServo: {deg:2d}° | "
-        f"Relative: {relative_deg:2d}° | "
-        f"{us} us | "
-        f"[{'#' * bar}{' ' * (30 - bar)}] "
+        f"\rPWM: {us:4d} us | "
+        f"Travel: {percent:5.1f}% | "
+        f"[{'#' * bar}{' ' * (30 - bar)}] | "
         f"{mode:20s}    "
     )
 
 
-def out(s):
-    sys.stdout.write(s)
+def out(message):
+
+    sys.stdout.write(message)
     sys.stdout.flush()
 
+
+# ==========================================
+# TERMINAL SETUP
+# ==========================================
 
 fd = sys.stdin.fileno()
 old_settings = termios.tcgetattr(fd)
 
-# Start at the released position
-current_deg = MIN_DEG
-set_pulse(deg_to_us(current_deg))
+# ==========================================
+# MAIN PROGRAM
+# ==========================================
 
 try:
+
+    # Always command the same release position
+    print("[SERVO] Moving to release position...")
+
+    current_us = set_pulse(RELEASE_US)
+
+    time.sleep(STARTUP_DELAY)
+
+    print(f"[SERVO] Release command: {current_us} us")
+
     tty.setraw(fd)
 
-    out("\r\n===== SERVO BRAKE TEST =====\r\n")
-    out("+ / u : Increase 5 degrees\r\n")
-    out("- / d : Decrease 5 degrees\r\n")
-    out("0 / r : Release       (40 degrees)\r\n")
-    out("1     :               45 degrees\r\n")
-    out("2     :               50 degrees\r\n")
-    out("3 / z : Partial brake (55 degrees)\r\n")
-    out("4 / f : Full brake    (60 degrees)\r\n")
-    out("q     : Release and quit\r\n\r\n")
+    out("\r\n========== AEB SERVO TEST ==========\r\n")
 
-    out(status(current_deg))
+    out(f"Release : {RELEASE_US} us\r\n")
+    out(f"Partial : {PARTIAL_US} us\r\n")
+    out(f"Full    : {FULL_US} us\r\n")
+
+    out("\r\n--------------- KEYS ---------------\r\n")
+
+    out("0 / r : Release brake\r\n")
+    out("1     : 25% travel\r\n")
+    out("2     : 50% travel\r\n")
+    out("3 / z : Partial brake\r\n")
+    out("4 / f : Full brake\r\n")
+    out("+ / u : Increase braking\r\n")
+    out("- / d : Decrease braking\r\n")
+    out("q     : Release and quit\r\n")
+
+    out("------------------------------------\r\n\r\n")
+
+    out(status(current_us))
 
     while True:
-        r, _, _ = select.select(
+
+        ready, _, _ = select.select(
             [sys.stdin], [], [], 0.05
         )
 
-        if not r:
+        if not ready:
             continue
 
-        ch = sys.stdin.read(1)
+        ch = sys.stdin.read(1).lower()
 
-        if ch in ("+", "u", "U"):
-            current_deg = min(
-                current_deg + STEP_DEG, MAX_DEG
-            )
+        if ch in ("+", "u"):
 
-        elif ch in ("-", "d", "D"):
-            current_deg = max(
-                current_deg - STEP_DEG, MIN_DEG
-            )
+            current_us -= STEP_US
 
-        elif ch in ("0", "r", "R"):
-            current_deg = MIN_DEG
+        elif ch in ("-", "d"):
+
+            current_us += STEP_US
+
+        elif ch in ("0", "r"):
+
+            current_us = RELEASE_US
 
         elif ch == "1":
-            current_deg = 45
+
+            current_us = percent_to_us(25)
 
         elif ch == "2":
-            current_deg = 50
 
-        elif ch in ("3", "z", "Z"):
-            current_deg = PARTIAL_DEG
+            current_us = percent_to_us(50)
 
-        elif ch in ("4", "f", "F"):
-            current_deg = MAX_DEG
+        elif ch in ("3", "z"):
 
-        elif ch in ("q", "Q", "\x03"):
+            current_us = PARTIAL_US
+
+        elif ch in ("4", "f"):
+
+            current_us = FULL_US
+
+        elif ch in ("q", "\x03"):
+
             break
 
         else:
+
             continue
 
-        set_pulse(deg_to_us(current_deg))
-        out(status(current_deg))
+        current_us = set_pulse(current_us)
+
+        out(status(current_us))
 
 finally:
-    # Return to 40 degrees before shutdown
-    set_pulse(deg_to_us(MIN_DEG))
-    time.sleep(0.5)
 
-    if USE_PIGPIO:
-        pi.set_servo_pulsewidth(PIN_SERVO, 0)
+    try:
+
+        # Return to the fixed release position
+        set_pulse(RELEASE_US)
+
+        time.sleep(1.5)
+
+        # Keep PWM active after quitting.
+        # Do NOT set pulse width to zero.
+
+    finally:
+
         pi.stop()
-    else:
-        pwm_sw.stop()
-        GPIO.cleanup()
 
-    termios.tcsetattr(
-        fd, termios.TCSADRAIN, old_settings
+        termios.tcsetattr(
+            fd,
+            termios.TCSADRAIN,
+            old_settings
+        )
+
+    out(
+        f"\r\nReleased to {RELEASE_US} us."
+        "\r\nRelease PWM remains active "
+        "while pigpiod is running."
+        "\r\nDone.\r\n"
     )
-
-    out("\r\nReleased to 40 degrees. Done.\r\n")
