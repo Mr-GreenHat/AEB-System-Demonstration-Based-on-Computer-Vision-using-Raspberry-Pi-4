@@ -36,9 +36,6 @@ SAFE_MAX_US = 2500
 
 STARTUP_DELAY = 1.5
 
-# Only enable after physically verifying positions
-PRESETS_VERIFIED = False
-
 # ==========================================
 # VALIDATION
 # ==========================================
@@ -48,7 +45,7 @@ if not (
     < PARTIAL_US
     < RELEASE_US <= SAFE_MAX_US
 ):
-    raise ValueError("Invalid servo calibration")
+    raise ValueError("Invalid servo configuration")
 
 # ==========================================
 # SERVO CONNECTION
@@ -71,7 +68,6 @@ print(f"[SERVO] Connected on GPIO {PIN_SERVO}")
 def set_pulse(us):
 
     us = int(us)
-
     us = max(FULL_US, min(us, RELEASE_US))
 
     result = pi.set_servo_pulsewidth(
@@ -105,8 +101,6 @@ def status(us):
     )
 
     percent = ratio * 100
-
-    # Nominal angle based on old calibration
     relative_deg = (RELEASE_US - us) / 10.0
 
     bar = int(ratio * 30)
@@ -177,11 +171,6 @@ try:
     out("- / d : Decrease braking\r\n")
     out("q     : Release and quit\r\n")
 
-    if not PRESETS_VERIFIED:
-        out("\r\nCALIBRATION MODE\r\n")
-        out("Preset braking keys disabled.\r\n")
-        out("Use + and - to calibrate manually.\r\n")
-
     out("------------------------------------\r\n\r\n")
 
     out(status(current_us))
@@ -199,39 +188,33 @@ try:
 
         if ch in ("+", "u"):
 
-            # Lower PWM = deeper braking
             current_us -= STEP_US
 
         elif ch in ("-", "d"):
 
-            # Higher PWM = release direction
             current_us += STEP_US
 
         elif ch in ("0", "r"):
 
             current_us = RELEASE_US
 
-        elif ch in ("1", "2", "3", "z", "4", "f"):
+        elif ch == "1":
 
-            if not PRESETS_VERIFIED:
+            current_us = percent_to_us(25)
 
-                out("\r\nCalibrate manually first.\r\n")
-                out(status(current_us))
-                continue
+        elif ch == "2":
 
-            if ch == "1":
-                current_us = percent_to_us(25)
+            current_us = percent_to_us(50)
 
-            elif ch == "2":
-                current_us = percent_to_us(50)
+        elif ch in ("3", "z"):
 
-            elif ch in ("3", "z"):
-                current_us = PARTIAL_US
+            current_us = PARTIAL_US
 
-            elif ch in ("4", "f"):
-                current_us = FULL_US
+        elif ch in ("4", "f"):
 
-        elif ch in ("q", "\x03"):
+            current_us = FULL_US
+
+        elif ch in ("q", "\x03", ""):
 
             break
 
@@ -247,13 +230,12 @@ finally:
 
     try:
 
-        # Always return to absolute release
+        # Return to absolute release position
         set_pulse(RELEASE_US)
 
         time.sleep(1.5)
 
-        # Keep release PWM active.
-        # Do not disable the PWM signal.
+        # Keep release PWM active after quitting
 
     finally:
 
