@@ -217,7 +217,7 @@ _speed_preset_idx = len(SPEED_PRESETS_MPS) - 1
 SERVO_RELEASE_US        = 2000
 SERVO_FULL_US           = 1000
 SERVO_AEB_RELEASE_DEG   = 40    # rest / no-brake position (physical 0 of brake travel)
-SERVO_AEB_PARTIAL_DEG   = 55    # partial brake (PARTIAL state)
+SERVO_AEB_PARTIAL_DEG   = 58    # partial brake (PARTIAL state)
 SERVO_AEB_FULL_DEG      = 60    # full brake (EMERGENCY state)
 PEDAL_FULL_PERCENT      = 100.0  # pedal % = full servo travel (recalibrated Arduino, pedal now reads 0–100%)
 
@@ -563,16 +563,13 @@ def tick_rpm_controller():
     if _relay_command is not False: return
     if sample[0]<=_rpm_prev_enc_t: return  # no nonzero keepalive without fresh data
     _rpm_prev_enc_t=sample[0]
-    dt=max(0.,min(.1,now-_rpm_last_step)); _rpm_last_step=now
+    dt=max(0.,min(.1,sample[0]-_arduino.last_send_time)); _rpm_last_step=now
     rpm=sample[7]; error=_rpm_target-rpm
-    # Recover from target-relative overshoot without aborting the trial.
-    # The independent absolute raw-speed check in telemetry_problem remains active.
+    # Restore original two-phase PI calculation, without integral resets.
+    # Keep the original standalone overspeed guard as well as the absolute guard.
     if rpm > 1.15 * _rpm_target:
-        _rpm_phase = "PI"
-        _rpm_output = 0.0
-        _rpm_i = 0.0
-        _rpm_p = _RPM_KP * error
-    elif _rpm_phase=="SOFT_START":
+        raise RuntimeError("Wheel overspeed")
+    if _rpm_phase=="SOFT_START":
         if now-_rpm_started>=STARTUP_TIMEOUT: raise RuntimeError("Soft start timeout")
         _rpm_ready=_rpm_ready+1 if rpm>=TAKEOVER_RATIO*_rpm_target else 0
         if _rpm_ready>=TAKEOVER_SAMPLES:
@@ -856,7 +853,7 @@ def manual_pedal_servo_deg(percent: float) -> float:
 
 
 def set_servo_deg(deg: float):
-    """Normalized command coordinate: 40 release, 55 partial, 60 full; not measured physical angle."""
+    """Normalized command coordinate: 40 release, 58 partial, 60 full; not measured physical angle."""
     set_servo_position(float(np.clip(deg, SERVO_AEB_RELEASE_DEG, SERVO_AEB_FULL_DEG)) / 100.0)
 
 
