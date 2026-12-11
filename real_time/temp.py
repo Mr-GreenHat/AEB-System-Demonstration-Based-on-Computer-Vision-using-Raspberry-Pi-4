@@ -27,7 +27,6 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from analysis.ego_sim import EgoVehicle
-from analysis.webcam_distance_test import main as vision_main
 
 
 # Research recorder: independent raw streams, common monotonic clock.
@@ -296,7 +295,7 @@ _drive_shutdown = threading.Event()
 _drive_fault = None
 _main_heartbeat = 0.0
 DRIVE_POLL_S = 0.02
-MAIN_HEARTBEAT_LIMIT_S = 1.0
+MAIN_HEARTBEAT_LIMIT_S = 0.35
 DISPLAY_INTERVAL_S = 0.20
 COMPACT_W, COMPACT_H = 960, 540
 
@@ -377,10 +376,11 @@ class ArduinoLink:
                 if self.ser.write(payload) != len(payload):
                     raise serial.SerialTimeoutException("Partial serial write")
                 record("serial_tx", line=line)
-                record("serial_timing", line=line, write_ms=(time.perf_counter()-started)*1000)
+                record("serial_timing", line=line, write_ms=(time.perf_counter()-started)*1000, result="ok")
             return True
 
         except serial.SerialTimeoutException:
+            record("serial_timing", line=line, write_ms=(time.perf_counter()-started)*1000, result="timeout")
             # Write failure: caller must stop the trial; do not blindly retry.
             print(f"[ARDUINO] Serial write timeout (skipping)", flush=True)
             return False
@@ -468,6 +468,7 @@ class ArduinoLink:
             _arduino_fault = "Bad telemetry: " + str(exc)
             return
         t = time.perf_counter()
+        record("telemetry_timing", gap_ms=(t-last_telemetry_time)*1000 if last_telemetry_time else None, pulses=pulses)
         _pedal_valid, _pedal_time = bool(valid), t
         pedal_percent, pedal_pressed, pedal_adc, pedal_voltage = pct, bool(pressed), adc, voltage
         manual_override = pedal_pressed
@@ -869,6 +870,7 @@ _vis = _VisionState()
 
 
 def _vision_worker():
+    from analysis.webcam_distance_test import main as vision_main
     frame_count = 0
     t_start = time.perf_counter()
 
@@ -1425,7 +1427,7 @@ def plot_results(time_log, distance_log, speed_log, ttc_log, travel_log, stop_re
 # Research mode state machine. Stationary guarded test rig only.
 # IR pulses per wheel revolution must match firmware and physical disc.
 IR_PPR = 48
-STALE_S = 1.0
+STALE_S = 0.5
 STOP_HOLD_S = 1.0
 STABLE_HOLD_S = 3.0
 MAX_TEST_KMH = 20  # change to 30 ONLY after verifying ratings, guards and cutoff
@@ -1495,7 +1497,11 @@ def main():
     if not _ON_RPI:
         raise RuntimeError("Physical Raspberry Pi required")
     parser=argparse.ArgumentParser()
-    parser.add_argument("--gui", action="store_true", help="Enable optional OpenCV dashboard; may cause loop timing faults")
+    display = parser.add_mutually_exclusive_group()
+    display.add_argument("--gui", dest="gui", action="store_true", help="Enable dashboard (default)")
+    display.add_argument("--no-gui", dest="gui", action="store_false", help="Terminal-only display")
+    parser.set_defaults(gui=True)
+    parser.add_argument("--no-vision", action="store_true", help="Skip YOLO and camera entirely; BRAKE/PEDAL modes only")
     args=parser.parse_args()
     if not args.gui and not sys.stdin.isatty():
         raise RuntimeError("Run in an interactive terminal, or use --gui")
@@ -1508,7 +1514,7 @@ def main():
            safe_ttc=SAFE_TTC, fcw_ttc=FCW_TTC, partial_ttc=PARTIAL_TTC,
            max_test_kmh=MAX_TEST_KMH, stable_hold_s=STABLE_HOLD_S, stop_hold_s=STOP_HOLD_S,
            servo_release_deg=SERVO_AEB_RELEASE_DEG, servo_partial_deg=SERVO_AEB_PARTIAL_DEG, servo_full_deg=SERVO_AEB_FULL_DEG, manual_pedal_start_pct=MANUAL_PEDAL_START_PCT)
-    mode, state, strength = "AEB", "IDLE", "PARTIAL"
+    mode, state, strength = ("BRAKE" if args.no_vision else "AEB"), "IDLE", "PARTIAL"
     presets = [k for k in (10,20,30) if k <= MAX_TEST_KMH]
     idx = 0
     stable_since = zero_since = None
@@ -1552,7 +1558,12 @@ def main():
         setup_gpio(); setup_done = True
         set_relay_output(True)
         if not _arduino.connect(): raise RuntimeError("Arduino connection failed")
-        vision = threading.Thread(target=_vision_worker, daemon=True); vision.start()
+        print(f"[CONFIG] vision={'OFF' if args.no_vision else 'ON'} gui={'ON' if args.gui else 'OFF'}", flush=True)
+        record("diagnostic_config", vision_enabled=not args.no_vision, gui_enabled=args.gui, main_timeout_s=MAIN_HEARTBEAT_LIMIT_S, telemetry_timeout_s=STALE_S)
+        if not args.no_vision:
+            vision = threading.Thread(target=_vision_worker, daemon=True); vision.start()
+        else:
+            print("[VISION] Disabled. BRAKE and PEDAL modes only; no camera-based AEB.", flush=True)
         if args.gui:
             cv2.namedWindow("AEB System", cv2.WINDOW_NORMAL)
             cv2.setWindowProperty("AEB System", cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
@@ -1644,7 +1655,8 @@ def main():
                     if not stopped or manual_override: message=telemetry_issue or ("Release pedal" if manual_override else "Wait for stationary wheel"); continue
                     set_relay_output(True); stop_drive_motor()
                     set_servo_deg(SERVO_AEB_RELEASE_DEG); set_warning_output(False)
-                    if action == "mode": mode = {"AEB":"BRAKE","BRAKE":"PEDAL","PEDAL":"AEB"}[mode]
+                    if action == "mode":
+                        mode = ({"BRAKE":"PEDAL","PEDAL":"BRAKE"} if args.no_vision else {"AEB":"BRAKE","BRAKE":"PEDAL","PEDAL":"AEB"})[mode]
                     state="IDLE"; initial=origin_pulses=brake_pulses=trigger_t=None
                     reference=""; collision=False; manual_used=False; _pedal_trip=False; brake_deg=SERVO_AEB_RELEASE_DEG; brake_mode=""; times.clear(); speeds.clear()
                     message="Select speed; START to arm"; continue
