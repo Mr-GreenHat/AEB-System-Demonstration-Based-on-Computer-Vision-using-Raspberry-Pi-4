@@ -289,6 +289,13 @@ _rpm_p = 0.0
 _rpm_ready = 0
 _rpm_started = 0.0
 _rpm_last_step = 0.0
+# Serialize controller updates with start/stop; no queued nonzero commands.
+_drive_lock = threading.RLock()
+_drive_shutdown = threading.Event()
+_drive_fault = None
+_main_heartbeat = 0.0
+DRIVE_POLL_S = 0.02
+MAIN_HEARTBEAT_LIMIT_S = 0.35
 
 
 # ============================================================
@@ -362,12 +369,16 @@ class ArduinoLink:
 
         try:
             with self.lock:
-                self.ser.write((line.strip() + "\n").encode("ascii"))
+                payload = (line.strip() + "\n").encode("ascii")
+                started = time.perf_counter()
+                if self.ser.write(payload) != len(payload):
+                    raise serial.SerialTimeoutException("Partial serial write")
                 record("serial_tx", line=line)
+                record("serial_timing", line=line, write_ms=(time.perf_counter()-started)*1000)
             return True
 
         except serial.SerialTimeoutException:
-            # Temporary timeout — port still alive, just retry next cycle
+            # Write failure: caller must stop the trial; do not blindly retry.
             print(f"[ARDUINO] Serial write timeout (skipping)", flush=True)
             return False
         except Exception as e:
@@ -500,6 +511,13 @@ _arduino = ArduinoLink(ARDUINO_PORT, ARDUINO_BAUD)
 # Drive motor functions — RPM closed-loop
 # ============================================================
 def set_drive_speed_mps(speed_mps: float):
+    with _drive_lock:
+        if _drive_fault or _drive_shutdown.is_set():
+            raise RuntimeError(_drive_fault or "Controller shutting down")
+        _set_drive_speed_locked(speed_mps)
+
+
+def _set_drive_speed_locked(speed_mps: float):
     global _rpm_target, _rpm_phase, _rpm_output, _rpm_pwm_actual, _rpm_i, _rpm_p
     global _rpm_ready, _rpm_started, _rpm_last_step, _rpm_prev_enc_t
     if manual_override or not telemetry_ok() or speed_mps <= 0:
@@ -512,21 +530,30 @@ def set_drive_speed_mps(speed_mps: float):
 
 
 def stop_drive_motor():
+    with _drive_lock:
+        _stop_drive_locked()
+
+
+def _stop_drive_locked():
     global _rpm_target, _rpm_pwm_actual, _rpm_phase, _rpm_output, _rpm_i, _rpm_p
     _rpm_target=0.; _rpm_pwm_actual=0; _rpm_phase="IDLE"; _rpm_output=_rpm_i=_rpm_p=0.
     if USE_ARDUINO and _arduino.connected:
         # STOP is not rate limited. Firmware maintains its pedal latch until reset.
-        _arduino.send_line("STOP")
-        _arduino.last_pwm=0; _arduino.last_send_time=time.perf_counter()
+        if _arduino.send_line("STOP"):
+            _arduino.last_pwm=0; _arduino.last_send_time=time.perf_counter()
 
 
 def tick_rpm_controller():
     global _rpm_pwm_actual, _rpm_prev_enc_t, _rpm_phase, _rpm_output, _rpm_i, _rpm_p, _rpm_ready, _rpm_last_step
     if _rpm_target<=0: return
-    issue = telemetry_problem()
+    sample=_raw_ir
+    issue = telemetry_problem(sample)
     if issue: raise RuntimeError(issue)
-    if manual_override: raise RuntimeError("Pedal pressed during propulsion")
-    sample=_raw_ir; now=time.perf_counter()
+    if manual_override or sample[5] or _pedal_trip:
+        set_relay_output(True)
+        _stop_drive_locked()
+        return  # main state machine handles manual braking
+    now=time.perf_counter()
     if now-_rpm_started<BRAKE_RELEASE_SETTLE_S: return
     if sample[0]<=_rpm_prev_enc_t: return  # no nonzero keepalive without fresh data
     _rpm_prev_enc_t=sample[0]
@@ -550,8 +577,36 @@ def tick_rpm_controller():
         if 0<=trial<=upper or (trial>upper and error<0) or (trial<0 and error>0): _rpm_i=candidate
         _rpm_output=max(0.,min(upper,_rpm_p+_rpm_i))
     _rpm_pwm_actual=int(_rpm_output)
+    # Recheck after calculation; never send nonzero PWM after a known stop/fault.
+    if _drive_shutdown.is_set() or time.perf_counter()-_main_heartbeat > MAIN_HEARTBEAT_LIMIT_S:
+        raise RuntimeError("Main control loop stalled")
+    if _relay_command is not False:
+        return
+    if telemetry_problem() or manual_override or _pedal_trip:
+        set_relay_output(True)
+        _stop_drive_locked()
+        raise RuntimeError("Drive permission changed before motor write")
     if not _arduino.set_motor(_rpm_pwm_actual,1): raise RuntimeError("Motor command failed")
     record("motor_control", phase=_rpm_phase, target_rpm=_rpm_target, rpm=rpm, error_rpm=error, pwm=_rpm_pwm_actual, p=_rpm_p, i=_rpm_i, d=0.)
+
+
+def drive_worker():
+    global _drive_fault
+    while not _drive_shutdown.is_set():
+        with _drive_lock:
+            if _rpm_target > 0 and not _drive_shutdown.is_set():
+                try:
+                    if time.perf_counter()-_main_heartbeat > MAIN_HEARTBEAT_LIMIT_S:
+                        raise RuntimeError("Main control loop stalled")
+                    tick_rpm_controller()
+                except Exception as exc:
+                    _drive_fault = str(exc)
+                    try:
+                        set_relay_output(True)
+                    finally:
+                        _stop_drive_locked()
+                    print("[DRIVE]", _drive_fault, flush=True)
+        _drive_shutdown.wait(DRIVE_POLL_S)
 
 
 # ============================================================
@@ -1396,7 +1451,7 @@ def export_trial_plots(folder):
 
 
 def main():
-    global _rec, _trial, manual_speed_mps, _pending_latency_t, _pedal_trip
+    global _rec, _trial, manual_speed_mps, _pending_latency_t, _pedal_trip, _main_heartbeat
     if not _ON_RPI:
         raise RuntimeError("Physical Raspberry Pi required")
     _rec = ResearchRecorder()
@@ -1421,7 +1476,8 @@ def main():
     pressed_at = [None]*3
     last_ir_seen = None
     last_zero_pulses = None
-    last_control = 0.0
+    drive_thread = None
+    last_display = 0.0
     vision = None
     setup_done = False
     times, speeds = [], []
@@ -1449,8 +1505,13 @@ def main():
         cv2.namedWindow("AEB System", cv2.WINDOW_NORMAL)
         cv2.setWindowProperty("AEB System", cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
         cv2.setMouseCallback("AEB System", _mouse_callback)
+        _main_heartbeat = time.perf_counter()
+        drive_thread = threading.Thread(target=drive_worker, name="motor-control", daemon=True)
+        drive_thread.start()
         while True:
             now = time.perf_counter()
+            _main_heartbeat = now
+            if _drive_fault and state != "FAULT": abort(_drive_fault)
             if _rec.error: raise RuntimeError("Research logging failed: "+_rec.error)
             refresh_manual_override_from_telemetry()
             ir = _raw_ir
@@ -1508,8 +1569,9 @@ def main():
                 if action == "abort": abort("Operator stop"); continue
                 if action in ("reset","mode"):
                     if active: abort("Operator reset"); continue
+                    if _drive_fault: message="Restart program after controller fault"; continue
                     if not stopped or manual_override: message=telemetry_issue or ("Release pedal" if manual_override else "Wait for stationary wheel"); continue
-                    stop_drive_motor(); set_relay_output(True)
+                    set_relay_output(True); stop_drive_motor()
                     set_servo_deg(SERVO_AEB_RELEASE_DEG); set_warning_output(False)
                     if action == "mode": mode = {"AEB":"BRAKE","BRAKE":"PEDAL","PEDAL":"AEB"}[mode]
                     state="IDLE"; initial=origin_pulses=brake_pulses=trigger_t=None
@@ -1525,7 +1587,9 @@ def main():
                         if state=="SPINUP":
                             _trial+=1; active=True; stable_since=None; trigger_t=None; collision=False
                             record("trial_start", mode=mode, target_kmh=presets[idx], strength=strength if mode=="BRAKE" else "MANUAL", initial_m=None, reference_m=None, camera_m=None, source="preset_brake" if mode=="BRAKE" else "pedal")
-                            event("START"); set_servo_deg(SERVO_AEB_RELEASE_DEG); set_drive_speed_mps(target); set_relay_output(False)
+                            event("START"); set_servo_deg(SERVO_AEB_RELEASE_DEG)
+                            with _drive_lock:
+                                set_drive_speed_mps(target); set_relay_output(False)
                 elif action == "start" and state == "INIT":
                     if not stopped or manual_override: message="Cannot start: wait for stationary wheel and released pedal"; continue
                     try: ref=float(reference) if reference else None
@@ -1535,7 +1599,9 @@ def main():
                     initial=live  # camera estimate drives scenario; tape reference separate
                     _trial+=1; active=True; stable_since=None; trigger_t=None; collision=False
                     record("trial_start", mode=mode, target_kmh=presets[idx], strength="AUTO", initial_m=initial, reference_m=ref, camera_m=live, source="camera")
-                    event("START"); state="SPINUP"; set_servo_deg(SERVO_AEB_RELEASE_DEG); set_drive_speed_mps(target); set_relay_output(False)
+                    event("START"); state="SPINUP"; set_servo_deg(SERVO_AEB_RELEASE_DEG)
+                    with _drive_lock:
+                        set_drive_speed_mps(target); set_relay_output(False)
                 elif action == "start" and state == "READY" and stable:
                     if mode=="BRAKE": state="TRIGGER"; brake_mode=strength
                     elif mode=="PEDAL": state="PEDAL_RUN"; event("SCENARIO_START")
@@ -1592,11 +1658,7 @@ def main():
             if active and trigger_t is not None and now-trigger_t>20.0: abort("Wheel failed to stop within observation limit")
             if active and now-_rpm_started>60.0: abort("Trial time limit")
             if state=="FAULT": cancel_relay_cut()
-            # Controller executes in this thread only: no concurrent nonzero PWM after stop.
-            if now-last_control>=0.10:
-                try: tick_rpm_controller()
-                except RuntimeError as exc: abort(str(exc))
-                last_control=now
+            # RPM control runs in drive_worker; main owns AEB decisions and display.
             if state!=last_state: event("STATE",state); last_state=state
             record("control", mode=mode,state=state,target_mps=target,ir_speed_mps=speed if fresh else None,raw_wheel_speed_mps=ir[2] if fresh else None,ir_pulses=ir[3] if ir else None,wheel_rpm=_enc_rpm_smoothed,controller_phase=_rpm_phase,pwm_last_sent=_arduino.last_pwm,servo_us=_last_servo_pulse_us,relay_cut_command=_relay_command,camera_distance_m=live,vision_age_s=vision_age,virtual_distance_m=remaining,ttc_s=ttc if math.isfinite(ttc) else None,pedal_percent=pedal_percent,pedal_pressed=manual_override,pedal_valid=_pedal_valid,telemetry_valid=fresh,telemetry_issue=telemetry_issue or "",stable=stable,collision=collision)
             times.append(now-_rec.start); speeds.append(speed if fresh else 0.0)
@@ -1606,15 +1668,19 @@ def main():
             frame=frame.copy()
             cv2.putText(frame,f"{mode} {state} | Trial {_trial} | {message}",(10,30),cv2.FONT_HERSHEY_SIMPLEX,.55,(255,255,255),2)
             if state=="INIT": cv2.putText(frame,f"Tape reference: {reference or '(optional)'} m",(10,60),cv2.FONT_HERSHEY_SIMPLEX,.6,(255,255,255),2)
-            _show(frame,np.zeros((WORLD_HEIGHT,WORLD_WIDTH,3),np.uint8))
+            if now-last_display >= 0.10:
+                _show(frame,np.zeros((WORLD_HEIGHT,WORLD_WIDTH,3),np.uint8))
+                last_display = now
             time.sleep(.01)
     except KeyboardInterrupt: pass
     finally:
+        _drive_shutdown.set()
         if setup_done:
             try: safe_hold()
             except Exception: pass
         if active: event("ABORT","Program exit")
         _vis.running=False
+        if drive_thread is not None: drive_thread.join()
         _arduino.close()
         cv2.destroyAllWindows()
         # Keep relay cut commanded; GPIO/power loss is NOT a safety interlock.
