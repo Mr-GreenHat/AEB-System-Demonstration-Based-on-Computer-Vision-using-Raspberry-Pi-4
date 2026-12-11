@@ -1509,7 +1509,10 @@ def main():
     parser.set_defaults(gui=True)
     parser.add_argument("--no-vision", action="store_true", help="Skip YOLO and camera entirely; BRAKE/PEDAL modes only")
     parser.add_argument("--enable-30", action="store_true", help="Enable 30 km/h only after verifying rig ratings, guards and independent cutoff")
+    parser.add_argument("--manual-distance", action="store_true", help="AEB with operator-entered virtual distance; no camera required")
     args=parser.parse_args()
+    if args.manual_distance:
+        args.no_vision = True
     if args.enable_30:
         MAX_TEST_KMH = 30
     if not args.gui and not sys.stdin.isatty():
@@ -1523,7 +1526,7 @@ def main():
            safe_ttc=SAFE_TTC, fcw_ttc=FCW_TTC, partial_ttc=PARTIAL_TTC,
            max_test_kmh=MAX_TEST_KMH, stable_hold_s=STABLE_HOLD_S, stop_hold_s=STOP_HOLD_S,
            servo_release_us=SERVO_AEB_RELEASE_US, servo_partial_us=SERVO_AEB_PARTIAL_US, servo_full_us=SERVO_AEB_FULL_US, manual_pedal_start_pct=MANUAL_PEDAL_START_PCT)
-    mode, state, strength = ("BRAKE" if args.no_vision else "AEB"), "IDLE", "PARTIAL"
+    mode, state, strength = ("BRAKE" if args.no_vision and not args.manual_distance else "AEB"), "IDLE", "PARTIAL"
     presets = [k for k in (10,20,30) if k <= MAX_TEST_KMH]
     idx = 0
     stable_since = zero_since = None
@@ -1576,7 +1579,7 @@ def main():
         if not args.no_vision:
             vision = threading.Thread(target=_vision_worker, daemon=True); vision.start()
         else:
-            print("[VISION] Disabled. BRAKE and PEDAL modes only; no camera-based AEB.", flush=True)
+            print("[VISION] Disabled. Manual-distance AEB available." if args.manual_distance else "[VISION] Disabled. BRAKE and PEDAL modes only.", flush=True)
         if args.gui:
             cv2.namedWindow("AEB System", cv2.WINDOW_NORMAL)
             gui_created = True
@@ -1680,7 +1683,7 @@ def main():
                     set_relay_output(True); stop_drive_motor()
                     set_servo_us(SERVO_AEB_RELEASE_US); set_warning_output(False)
                     if action == "mode":
-                        mode = ({"BRAKE":"PEDAL","PEDAL":"BRAKE"} if args.no_vision else {"AEB":"BRAKE","BRAKE":"PEDAL","PEDAL":"AEB"})[mode]
+                        mode = ({"BRAKE":"PEDAL","PEDAL":"BRAKE"} if args.no_vision and not args.manual_distance else {"AEB":"BRAKE","BRAKE":"PEDAL","PEDAL":"AEB"})[mode]
                     state="IDLE"; initial=origin_pulses=brake_pulses=trigger_t=None
                     reference=""; collision=False; manual_used=False; _pedal_trip=False; brake_us=SERVO_AEB_RELEASE_US; brake_mode=""; times.clear(); speeds.clear()
                     message="Select speed; START to arm"; continue
@@ -1689,7 +1692,7 @@ def main():
                     elif action == "strength" and mode=="BRAKE": strength="EMERGENCY" if strength=="PARTIAL" else "PARTIAL"
                     elif action == "start":
                         if not stopped or manual_override: message=telemetry_issue or ("Release pedal" if manual_override else "Wait for stationary wheel"); continue
-                        if mode=="AEB": state="INIT"; reference=""; message="Type reference distance (m), START to confirm"
+                        if mode=="AEB": state="INIT"; reference=""; message="Type virtual distance (m), START to confirm" if args.manual_distance else "Type reference distance (m), START to confirm"
                         else: state="SPINUP"
                         if state=="SPINUP":
                             _trial+=1; active=True; stable_since=None; trigger_t=None; collision=False
@@ -1702,10 +1705,15 @@ def main():
                     try: ref=float(reference) if reference else None
                     except ValueError: message="Invalid reference"; continue
                     if ref is not None and (not math.isfinite(ref) or ref<=0): message="Invalid reference"; continue
-                    if live is None or vision_age>1.0: message="Need fresh camera detection"; continue
-                    initial=live  # camera estimate drives scenario; tape reference separate
+                    if args.manual_distance:
+                        if ref is None:
+                            message="Enter a positive virtual distance first"; continue
+                        initial=ref
+                    else:
+                        if live is None or vision_age>1.0: message="Need fresh camera detection"; continue
+                        initial=live
                     _trial+=1; active=True; stable_since=None; trigger_t=None; collision=False
-                    record("trial_start", mode=mode, target_kmh=presets[idx], strength="AUTO", initial_m=initial, reference_m=ref, camera_m=live, source="camera")
+                    record("trial_start", mode=mode, target_kmh=presets[idx], strength="AUTO", initial_m=initial, reference_m=ref, camera_m=None if args.manual_distance else live, source="manual_distance" if args.manual_distance else "camera")
                     event("START"); state="SPINUP"; set_servo_us(SERVO_AEB_RELEASE_US)
                     with _drive_lock:
                         set_drive_speed_mps(target); set_relay_output(False)
@@ -1721,9 +1729,11 @@ def main():
                     if mode=="BRAKE": state="TRIGGER"; brake_mode=strength
                     elif mode=="PEDAL": state="PEDAL_RUN"; event("SCENARIO_START")
                     else:
-                        if live is None or vision_age>1.0: message="Need fresh camera detection"; continue
-                        initial=live; origin_pulses=ir[3]; state="RUN"
-                        record("scenario_start", camera_m=initial, reference_m=float(reference) if reference else None, pulses=origin_pulses, speed_mps=speed)
+                        if not args.manual_distance:
+                            if live is None or vision_age>1.0: message="Need fresh camera detection"; continue
+                            initial=live
+                        origin_pulses=ir[3]; state="RUN"
+                        record("scenario_start", camera_m=None if args.manual_distance else initial, reference_m=float(reference) if reference else None, pulses=origin_pulses, speed_mps=speed, initial_m=initial, source="manual_distance" if args.manual_distance else "camera")
                         event("SCENARIO_START")
             if state == "SPINUP":
                 if stable:
@@ -1777,7 +1787,7 @@ def main():
                 cancel_relay_cut(); set_relay_output(True)
             if active and state in ("PARTIAL","EMERGENCY","MANUAL") and stopped and trigger_t is not None and now-trigger_t>=STOP_HOLD_S:
                 event("STOP_CONFIRMED", "virtual_collision" if collision else "no_virtual_collision")
-                record("trial_end", mode=mode, strength=brake_mode, stop_pulses=ir[3], scenario_start_pulses=origin_pulses, first_brake_pulses=brake_pulses, reference_m=float(reference) if reference else None, initial_camera_m=initial, first_zero_observed_s=zero_since-_rec.start if zero_since is not None else None, equivalent_distance_m=(ir[3]-brake_pulses)*WHEEL_CIRCUMFERENCE_M/IR_PPR, collision=collision if mode=="AEB" and origin_pulses is not None else None, manual_used=manual_used, duration_s=now-trigger_t)
+                record("trial_end", mode=mode, strength=brake_mode, stop_pulses=ir[3], scenario_start_pulses=origin_pulses, first_brake_pulses=brake_pulses, reference_m=float(reference) if reference else None, initial_camera_m=None if args.manual_distance else initial, initial_distance_m=initial, distance_source=("manual_distance" if args.manual_distance else "camera") if mode=="AEB" else None, first_zero_observed_s=zero_since-_rec.start if zero_since is not None else None, equivalent_distance_m=(ir[3]-brake_pulses)*WHEEL_CIRCUMFERENCE_M/IR_PPR, collision=collision if mode=="AEB" and origin_pulses is not None else None, manual_used=manual_used, duration_s=now-trigger_t)
                 active=False; state="STOP"
                 completed_stop_pulses = ir[3]
                 message="Saved; brake held until pedal released"
@@ -1813,7 +1823,7 @@ def main():
                 # Resize before drawing overlays; avoid copying the full camera frame each loop.
                 frame=_resize_letterbox(frame,550,310)
                 cv2.putText(frame,f"{mode} {state} | Trial {_trial}",(10,24),cv2.FONT_HERSHEY_SIMPLEX,.5,(255,255,255),1)
-                if state=="INIT": cv2.putText(frame,f"Tape reference: {reference or '(optional)'} m",(10,48),cv2.FONT_HERSHEY_SIMPLEX,.5,(255,255,255),1)
+                if state=="INIT": cv2.putText(frame,f"{'Virtual distance' if args.manual_distance else 'Tape reference'}: {reference or '(enter value)'} m",(10,48),cv2.FONT_HERSHEY_SIMPLEX,.5,(255,255,255),1)
                 if _exit_requested:
                     break
                 try:
