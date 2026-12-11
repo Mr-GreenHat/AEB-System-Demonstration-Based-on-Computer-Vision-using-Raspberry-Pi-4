@@ -1642,7 +1642,7 @@ def main():
                 frame, live, vision_age = _vis.frame, _vis.distance, now-_vis.updated
             if active and not fresh: abort(telemetry_issue or "Telemetry unavailable")
             if active and state == "SPINUP" and now-_rpm_started>SPINUP_LIMIT_S:
-                abort("Speed stabilization timeout")
+                abort("Spinup time limit; operator trigger not received")
             # Manual pedal in IDLE may exercise servo with drive power cut.
             if state in ("IDLE","INIT") and fresh:
                 set_servo_deg(manual_pedal_servo_deg(pedal_percent) if manual_override else SERVO_AEB_RELEASE_DEG)
@@ -1692,9 +1692,13 @@ def main():
                     event("START"); state="SPINUP"; set_servo_deg(SERVO_AEB_RELEASE_DEG)
                     with _drive_lock:
                         set_drive_speed_mps(target); set_relay_output(False)
-                elif action == "start" and state == "READY":
-                    if not fresh or _rpm_phase != "PI" or abs(speed-target) > target*TRIGGER_TOLERANCE:
-                        event("TRIGGER_BLOCKED", "Speed or telemetry outside trigger tolerance")
+                elif action == "start" and state in ("SPINUP", "READY"):
+                    # Operator may trigger without waiting for the stable-speed hold.
+                    if not fresh or manual_override or _pedal_trip or _drive_fault:
+                        event("TRIGGER_BLOCKED", "Check telemetry, pedal or drive fault")
+                        continue
+                    if abs(speed-target) > target*TRIGGER_TOLERANCE:
+                        event("TRIGGER_BLOCKED", "Wait until speed is within 10% of target")
                         continue
                     record("trigger_speed", mode=mode, target_mps=target, speed_mps=speed, raw_speed_mps=ir[2])
                     if mode=="BRAKE": state="TRIGGER"; brake_mode=strength
@@ -1709,10 +1713,10 @@ def main():
                     state = "READY"
                     message = "START to trigger"
                 else:
-                    message = "Waiting for speed within 5% for 3 s"
+                    message = "Press START when speed is within 10% of target"
             elif state == "READY":
                 # READY is latched; faults and operator stops still take precedence.
-                if fresh and _rpm_phase == "PI" and abs(speed-target) <= target*TRIGGER_TOLERANCE:
+                if fresh and not manual_override and abs(speed-target) <= target*TRIGGER_TOLERANCE:
                     message = "START to trigger"
                 else:
                     message = "READY; waiting for speed within 10% to trigger"
