@@ -1,0 +1,5 @@
+time_s,trial,mode,target_kmh,strength,initial_m,reference_m,camera_m,source
+19.5722688259998,1,AEB,10,AUTO,9.0,9.0,,manual_distance
+83.77502306699989,2,AEB,20,AUTO,9.0,9.0,,manual_distance
+146.57334993899985,3,AEB,20,AUTO,9.0,9.0,,manual_distance
+191.81699517699963,4,AEB,30,AUTO,9.0,9.0,,manual_distance

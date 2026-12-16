@@ -1,0 +1,2 @@
+time_s,trial,kp,ki,kd,smooth_n,startup_pwm_per_s,takeover_ratio,pwm_rise_per_s,stable_tolerance,trigger_tolerance,wheel_circumference_m,ir_ppr,safe_ttc,fcw_ttc,partial_ttc,max_test_kmh,stable_hold_s,stop_hold_s,servo_release_us,servo_partial_us,servo_full_us,manual_pedal_start_pct
+0.008354781999969418,0,2.0,0.2,0.0,5,15.0,0.8,30.0,0.05,0.1,1.596,48,2.6,1.6,0.6,30,3.0,1.0,500,850,944,50.0

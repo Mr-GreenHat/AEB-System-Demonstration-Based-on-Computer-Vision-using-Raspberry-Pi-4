@@ -1,0 +1,4 @@
+time_s,trial,mode,strength,stop_pulses,scenario_start_pulses,first_brake_pulses,reference_m,initial_camera_m,initial_distance_m,distance_source,first_zero_observed_s,equivalent_distance_m,collision,manual_used,duration_s
+47.35630756899991,1,AEB,EMERGENCY,1741,1495,1647,9.0,,9.0,manual_distance,46.34712170900002,3.1255,False,False,2.509405101000084
+160.1508558839996,3,AEB,PARTIAL,8159,7945,7959,9.0,,9.0,manual_distance,159.1418069719998,6.650000000000001,False,False,3.2015927340003145
+219.61128057899987,4,AEB,EMERGENCY,12902,12721,12721,9.0,,9.0,manual_distance,218.60379257799968,6.018250000000001,False,False,1.9511387930001547

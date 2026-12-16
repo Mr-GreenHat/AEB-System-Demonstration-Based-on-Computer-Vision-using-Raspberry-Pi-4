@@ -1,0 +1,9 @@
+time_s,trial,mode,target_kmh,strength,initial_m,reference_m,camera_m,source
+4.502119708000009,1,BRAKE,10,PARTIAL,,,,preset_brake
+53.88045165599999,2,BRAKE,10,EMERGENCY,,,,preset_brake
+88.39588896099997,3,BRAKE,20,EMERGENCY,,,,preset_brake
+129.150517166,4,BRAKE,20,PARTIAL,,,,preset_brake
+163.88201351300006,5,BRAKE,30,PARTIAL,,,,preset_brake
+214.52178685,6,BRAKE,30,EMERGENCY,,,,preset_brake
+260.021303281,7,BRAKE,30,EMERGENCY,,,,preset_brake
+269.30837845200006,8,BRAKE,30,EMERGENCY,,,,preset_brake

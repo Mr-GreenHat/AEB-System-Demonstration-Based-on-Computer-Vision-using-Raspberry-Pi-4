@@ -1,0 +1,4 @@
+time_s,trial,camera_m,reference_m,pulses,speed_mps,initial_m,source
+42.84691929799965,1,,9.0,1495,2.6600000000000006,9.0,manual_distance
+156.8525961649998,3,,9.0,7945,5.3865,9.0,manual_distance
+217.65948669399995,4,,9.0,12721,7.6475,9.0,manual_distance

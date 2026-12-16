@@ -1,0 +1,5 @@
+time_s,trial,mode,target_kmh,strength,initial_m,reference_m,camera_m,source
+51.185801374999755,1,PEDAL,10,MANUAL,,,,pedal
+82.03011358399999,2,PEDAL,20,MANUAL,,,,pedal
+135.25836667299973,3,PEDAL,30,MANUAL,,,,pedal
+177.08034155399992,4,PEDAL,30,MANUAL,,,,pedal

@@ -1,0 +1,5 @@
+time_s,trial,mode,strength,stop_pulses,scenario_start_pulses,first_brake_pulses,reference_m,initial_camera_m,initial_distance_m,distance_source,first_zero_observed_s,equivalent_distance_m,collision,manual_used,duration_s
+64.2618625619998,1,PEDAL,MANUAL,728,,687,,,,,63.25567716099977,1.36325,,True,1.5738636010000846
+104.39909006700009,2,PEDAL,MANUAL,3302,,3212,,,,,103.38959066000007,2.9925,,True,1.635006292000071
+162.95901719199992,3,PEDAL,MANUAL,7831,,7718,,,,,161.94794764400012,3.7572500000000004,,True,1.7163581089998843
+213.69726744699983,4,PEDAL,MANUAL,14225,,14099,,,,,212.69124940899974,4.1895,,True,1.9033264540003074

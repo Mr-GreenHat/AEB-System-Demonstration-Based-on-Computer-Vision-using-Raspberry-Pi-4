@@ -1,0 +1,4 @@
+mode,target_kmh,initial_distance_m,strength,distance_source,completed,braking_time_s_n,braking_time_s_mean,braking_time_s_sd,average_deceleration_mps2_n,average_deceleration_mps2_mean,average_deceleration_mps2_sd,decision_to_stop_distance_m_n,decision_to_stop_distance_m_mean,decision_to_stop_distance_m_sd,modeled_clearance_m_n,modeled_clearance_m_mean,modeled_clearance_m_sd,reference_clearance_m_n,reference_clearance_m_mean,reference_clearance_m_sd
+BRAKE,20.0,,PARTIAL,preset_brake,1,1,1.1004728310000473,,1,4.229999931729163,,1,5.985,,0,,,0,,
+AEB,30.0,9.0,AUTO,manual_distance,1,1,0.39948174699975425,,1,18.311224617740795,,1,6.018250000000001,,1,2.98175,,1,2.98175,
+PEDAL,30.0,,MANUAL,pedal,1,1,0.4001254310001059,,1,16.619788408296,,1,4.1895,,0,,,0,,

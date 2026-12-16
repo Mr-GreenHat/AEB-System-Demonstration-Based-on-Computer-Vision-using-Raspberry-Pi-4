@@ -1,0 +1,2 @@
+time_s,trial,pulse_us,previous_pulse_us,aeb_trigger_clock,command_clock_s
+0.009397869999986597,0,944,500,,0.009369241000001693

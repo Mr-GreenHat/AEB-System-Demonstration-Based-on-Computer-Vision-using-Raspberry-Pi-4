@@ -1,0 +1,4 @@
+time_s,trial,mode,strength,stop_pulses,scenario_start_pulses,first_brake_pulses,reference_m,initial_camera_m,initial_distance_m,distance_source,first_zero_observed_s,equivalent_distance_m,collision,manual_used,duration_s
+16.51302509700008,1,BRAKE,MANUAL,0,,0,,,,,2.092488651999929,0.0,,True,1.0012779590001628
+79.07305194700007,2,BRAKE,PARTIAL,4520,,4135,,,,,78.06227848999993,12.801250000000001,,False,3.8856102429999737
+122.204042114,3,BRAKE,EMERGENCY,8553,,8451,,,,,121.20190463199992,3.3915,,False,1.6488646630000403

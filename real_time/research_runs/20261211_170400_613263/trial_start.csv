@@ -1,0 +1,9 @@
+time_s,trial,mode,target_kmh,strength,initial_m,reference_m,camera_m,source
+49.717250178000086,1,AEB,10,AUTO,3.0,3.0,,manual_distance
+126.47179100000017,2,AEB,20,AUTO,3.0,3.0,,manual_distance
+202.47984311200003,3,AEB,30,AUTO,3.0,3.0,,manual_distance
+262.6850808669999,4,AEB,10,AUTO,6.0,6.0,,manual_distance
+306.1057020820001,5,AEB,20,AUTO,6.0,6.0,,manual_distance
+369.65041290600016,6,AEB,20,AUTO,6.0,6.0,,manual_distance
+418.4883244790001,7,AEB,30,AUTO,6.0,6.0,,manual_distance
+477.3041450009998,8,AEB,10,AUTO,9.0,9.0,,manual_distance
