@@ -195,6 +195,9 @@ MAX_MOTOR_PWM = 255
 # MDD10 PWM/DIR are controlled by Arduino, not Pi.
 PIN_SERVO = 18
 PIN_BUZZER = 16
+BUZZER_TYPE = "passive"  # passive, active-high, or active-low
+BUZZER_HZ = 2500
+_buzzer_pwm = None
 PIN_LED = 21
 PIN_RELAY = 26       # HIGH = relay coil energised = power CUT, if wired that way
 
@@ -300,7 +303,7 @@ DRIVE_POLL_S = 0.02
 MAIN_HEARTBEAT_LIMIT_S = 1.0  # GUI/main-loop deadline; not the Arduino watchdog
 DISPLAY_INTERVAL_S = 0.33
 GUI_POLL_INTERVAL_S = 0.05
-SHUTDOWN_CONFIRM_S = 30.0
+SHUTDOWN_STOP_TIMEOUT_S = 20.0
 COMPACT_W, COMPACT_H = 960, 540
 
 
@@ -676,7 +679,7 @@ def _safe_add_event(pin, edge, callback, bouncetime=0):
 
 
 def setup_gpio():
-    global _servo_pwm, _last_servo_pulse_us
+    global _servo_pwm, _last_servo_pulse_us, _buzzer_pwm
 
     if not _ON_RPI:
         print("[GPIO] Not running on Raspberry Pi. GPIO disabled.", flush=True)
@@ -685,8 +688,13 @@ def setup_gpio():
     GPIO.setwarnings(False)
     GPIO.setmode(GPIO.BCM)
 
-    for pin in (PIN_BUZZER, PIN_LED, PIN_RELAY):
-        GPIO.setup(pin, GPIO.OUT, initial=GPIO.HIGH if pin == PIN_RELAY else GPIO.LOW)
+    GPIO.setup(PIN_RELAY, GPIO.OUT, initial=GPIO.HIGH)
+    GPIO.setup(PIN_LED, GPIO.OUT, initial=GPIO.LOW)
+    GPIO.setup(PIN_BUZZER, GPIO.OUT, initial=GPIO.HIGH if BUZZER_TYPE == "active-low" else GPIO.LOW)
+    if BUZZER_TYPE == "passive":
+        _buzzer_pwm = GPIO.PWM(PIN_BUZZER, BUZZER_HZ)
+        _buzzer_pwm.start(0)
+    print(f"[GPIO] Buzzer BCM {PIN_BUZZER}: {BUZZER_TYPE}", flush=True)
 
     for pin in (PIN_BTN1, PIN_BTN2, PIN_BTN3):
         GPIO.setup(pin, GPIO.IN, pull_up_down=GPIO.PUD_UP)
@@ -784,10 +792,18 @@ def set_warning_output(enabled: bool):
     if not _ON_RPI:
         return
 
+    global _warning_command
+    if _warning_command == enabled:
+        return
     state = GPIO.HIGH if enabled else GPIO.LOW
     GPIO.output(PIN_LED, state)
-    GPIO.output(PIN_BUZZER, state)
-    global _warning_command
+    if BUZZER_TYPE == "passive":
+        if _buzzer_pwm is not None:
+            _buzzer_pwm.ChangeDutyCycle(50 if enabled else 0)
+    elif BUZZER_TYPE == "active-low":
+        GPIO.output(PIN_BUZZER, GPIO.LOW if enabled else GPIO.HIGH)
+    else:
+        GPIO.output(PIN_BUZZER, state)
     if _warning_command != enabled:
         _warning_command = enabled
         record("warning", enabled=enabled)
@@ -1502,7 +1518,7 @@ def export_trial_plots(folder):
 
 
 def main():
-    global _rec, _trial, manual_speed_mps, _pending_latency_t, _pedal_trip, _main_heartbeat, MAX_TEST_KMH
+    global _rec, _trial, manual_speed_mps, _pending_latency_t, _pedal_trip, _main_heartbeat, MAX_TEST_KMH, BUZZER_TYPE
     if not _ON_RPI:
         raise RuntimeError("Physical Raspberry Pi required")
     parser=argparse.ArgumentParser()
@@ -1513,7 +1529,9 @@ def main():
     parser.add_argument("--no-vision", action="store_true", help="Skip YOLO and camera entirely; BRAKE/PEDAL modes only")
     parser.add_argument("--enable-30", action="store_true", help="Enable 30 km/h only after verifying rig ratings, guards and independent cutoff")
     parser.add_argument("--manual-distance", action="store_true", help="AEB with operator-entered virtual distance; no camera required")
+    parser.add_argument("--buzzer-type", choices=("passive", "active-high", "active-low"), default=BUZZER_TYPE)
     args=parser.parse_args()
+    BUZZER_TYPE = args.buzzer_type
     if args.manual_distance:
         args.no_vision = True
     if args.enable_30:
@@ -1859,7 +1877,7 @@ def main():
             event("ABORT", "Program exit")
         if drive_thread is not None:
             drive_thread.join(timeout=2.0)
-        # Close the GUI BEFORE any terminal confirmation or plot generation.
+        # Close the GUI before stationary verification or plot generation.
         if gui_created:
             try:
                 cv2.destroyAllWindows()
@@ -1873,18 +1891,14 @@ def main():
                 if drive_thread is not None and drive_thread.is_alive():
                     raise RuntimeError("Motor-control thread did not stop")
                 set_relay_output(True)
-                print("[SHUTDOWN] Isolate motor supply physically. Type YES in the terminal to permit release to 500 us.", flush=True)
-                confirmed = False
-                if sys.stdin.isatty():
-                    if select.select([sys.stdin], [], [], SHUTDOWN_CONFIRM_S)[0]:
-                        confirmed = sys.stdin.readline().strip().upper() == "YES"
-                if not confirmed:
-                    print("[SHUTDOWN] Isolation not confirmed; brake held.", flush=True)
-                elif not _USE_PIGPIO:
+                if not _arduino.send_line("STOP"):
+                    raise RuntimeError("Arduino STOP command failed")
+                _arduino.last_pwm = 0
+                if not _USE_PIGPIO:
                     print("[SHUTDOWN] Persistent release requires pigpio; brake held.", flush=True)
                 else:
-                    # Require NEW stationary samples after isolation confirmation.
-                    deadline = time.monotonic() + 20.0
+                    # No typed confirmation. Require fresh stationary telemetry after STOP.
+                    deadline = time.monotonic() + SHUTDOWN_STOP_TIMEOUT_S
                     zero_start = None
                     last_sample = time.perf_counter()
                     last_pulses = None
@@ -1906,7 +1920,15 @@ def main():
                                     # Verify the commanded pulse at the pigpio backend.
                                     if _pigpio_pi.get_servo_pulsewidth(PIN_SERVO) != SERVO_AEB_RELEASE_US:
                                         raise RuntimeError("Release pulse readback mismatch")
-                                    time.sleep(1.5)
+                                    # Keep checking during servo travel; reapply if movement or invalid data appears.
+                                    settle_until = time.monotonic() + 1.5
+                                    while time.monotonic() < settle_until:
+                                        check = _raw_ir
+                                        if (telemetry_problem(check) or check[1] != 0
+                                                or check[3] != last_pulses or check[5]
+                                                or _relay_command is not True):
+                                            raise RuntimeError("Movement or invalid telemetry during release")
+                                        time.sleep(0.02)
                                     released = True
                                     set_warning_output(False)
                                     print("[SHUTDOWN] Released to 500 us; PWM remains active.", flush=True)
@@ -1925,6 +1947,13 @@ def main():
                     set_servo_us(SERVO_AEB_FULL_US)
                 except Exception as exc:
                     print(f"[SHUTDOWN] Brake hold failed: {exc}", flush=True)
+        if setup_done:
+            try:
+                set_warning_output(False)
+                if _buzzer_pwm is not None:
+                    _buzzer_pwm.stop()
+            except Exception as exc:
+                print(f"[SHUTDOWN] Buzzer cleanup: {exc}", flush=True)
         _arduino.close()
         if vision:
             vision.join(timeout=1)
