@@ -1231,7 +1231,12 @@ def _make_dashboard(cam_frame):
     gap = _ds.get("virtual_distance")
     ttc = _ds.get("ttc",math.inf)
     label(565,85,f"Speed: {speed:.2f} km/h | Target: {target:.0f}")
-    label(565,113,"Distance: " + (f"{gap:.2f} m" if gap is not None else "---"))
+    label(565,113,"Virtual gap: " + (f"{gap:.2f} m" if gap is not None else "---"))
+    if _ds.get("manual_distance"):
+        camera = _ds.get("display_camera_distance")
+        label(565,280,"Camera (display only): " + (f"{camera:.2f} m" if camera is not None else "---"),.43)
+        initial_value = _ds.get("locked_initial_distance")
+        label(565,302,"Manual initial: " + (f"{initial_value:.2f} m" if initial_value is not None else "---"),.43)
     label(565,141,"TTC: " + (f"{ttc:.2f} s" if math.isfinite(ttc) else "---"))
     label(565,169,f"Pedal: {_ds.get('pedal_percent',0):.1f}%")
     label(565,197,"Warning: " + ("ON" if _ds.get("warning_on") else "OFF"))
@@ -1526,13 +1531,14 @@ def main():
     display.add_argument("--gui", dest="gui", action="store_true", help="Enable dashboard (default)")
     display.add_argument("--no-gui", dest="gui", action="store_false", help="Terminal-only display")
     parser.set_defaults(gui=True)
-    parser.add_argument("--no-vision", action="store_true", help="Skip YOLO and camera entirely; BRAKE/PEDAL modes only")
+    parser.add_argument("--no-vision", action="store_true", help="Skip YOLO and camera; AEB remains available with --manual-distance")
     parser.add_argument("--enable-30", action="store_true", help="Enable 30 km/h only after verifying rig ratings, guards and independent cutoff")
-    parser.add_argument("--manual-distance", action="store_true", help="AEB with operator-entered virtual distance; no camera required")
+    parser.add_argument("--manual-distance", action="store_true", help="AEB with operator-entered virtual distance; YOLO display only with GUI unless --no-vision")
     parser.add_argument("--buzzer-type", choices=("passive", "active-high", "active-low"), default=BUZZER_TYPE)
     args=parser.parse_args()
     BUZZER_TYPE = args.buzzer_type
-    if args.manual_distance:
+    # Manual distance controls TTC; vision is display-only when GUI is enabled.
+    if args.manual_distance and not args.gui:
         args.no_vision = True
     if args.enable_30:
         MAX_TEST_KMH = 30
@@ -1598,6 +1604,8 @@ def main():
         print(f"[CONFIG] vision={'OFF' if args.no_vision else 'ON'} gui={'ON' if args.gui else 'OFF'}", flush=True)
         record("diagnostic_config", vision_enabled=not args.no_vision, gui_enabled=args.gui, main_timeout_s=MAIN_HEARTBEAT_LIMIT_S, telemetry_timeout_s=STALE_S)
         if not args.no_vision:
+            if args.manual_distance:
+                print("[VISION] YOLO display only; TTC uses manual initial distance and wheel pulses.", flush=True)
             vision = threading.Thread(target=_vision_worker, daemon=True); vision.start()
         else:
             print("[VISION] Disabled. Manual-distance AEB available." if args.manual_distance else "[VISION] Disabled. BRAKE and PEDAL modes only.", flush=True)
@@ -1837,6 +1845,7 @@ def main():
             record("control", mode=mode,state=state,target_mps=target, sample_time_s=ir[0]-_rec.start if ir else None, scenario_travel_m=(ir[3]-origin_pulses)*WHEEL_CIRCUMFERENCE_M/IR_PPR if ir and origin_pulses is not None else None,ir_speed_mps=speed if fresh else None,raw_wheel_speed_mps=ir[2] if fresh else None,ir_pulses=ir[3] if ir else None,wheel_rpm=_enc_rpm_smoothed,controller_phase=_rpm_phase,pwm_last_sent=_arduino.last_pwm,servo_us=_last_servo_pulse_us,relay_cut_command=_relay_command,camera_distance_m=live,vision_age_s=vision_age,virtual_distance_m=remaining,ttc_s=ttc if math.isfinite(ttc) else None,pedal_percent=pedal_percent,pedal_pressed=manual_override,pedal_valid=_pedal_valid,telemetry_valid=fresh,telemetry_issue=telemetry_issue or "",stable=stable,collision=collision)
             times.append(now-_rec.start); speeds.append(speed if fresh else 0.0)
             times=times[-1000:]; speeds=speeds[-1000:]
+            _ds.update(manual_distance=args.manual_distance, display_camera_distance=live if vision_age<=1.0 else None)
             _ds.update(state=state,heading=f"{mode} | {strength if mode=='BRAKE' else 'AUTO'} | {message}"[:75],current_speed=speed if fresh else 0,manual_speed_mps=target,virtual_distance=remaining,ttc=ttc,brake_on=(_last_servo_pulse_us is not None and _last_servo_pulse_us > SERVO_AEB_RELEASE_US) or manual_override,warning_on=bool(_warning_command),brake_level=0 if _last_servo_pulse_us is None else min(1,max(0,(_last_servo_pulse_us-SERVO_AEB_RELEASE_US)/(SERVO_AEB_FULL_US-SERVO_AEB_RELEASE_US))),manual_override=manual_override,pedal_percent=pedal_percent,time_log=times,speed_log=speeds,locked_initial_distance=initial,robot_z=initial-remaining if initial is not None and remaining is not None else 0)
             if not args.gui and now-last_terminal_status>=1.0:
                 print(f"[STATUS] {mode} {state} trial={_trial} brake={strength if mode=='BRAKE' else ('MANUAL' if mode=='PEDAL' else 'AUTO')} servo={_last_servo_pulse_us}us target={target*3.6:.1f}km/h RPM={_enc_rpm_smoothed:.1f} PWM={_arduino.last_pwm} pulses={ir[3] if ir else None} pedal={pedal_percent:.1f}% relay_cut={_relay_command} reference={reference} camera={live} | {message}", flush=True)
