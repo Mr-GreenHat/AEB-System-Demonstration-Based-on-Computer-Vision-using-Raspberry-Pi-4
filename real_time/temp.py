@@ -13,6 +13,9 @@ import numpy as np
 import time
 import math
 import threading
+import multiprocessing as mp
+import os
+import signal
 import serial
 import serial.tools.list_ports
 import sys
@@ -97,7 +100,7 @@ except ImportError:
 # ============================================================
 try:
     import pigpio as _pigpio_mod
-    _pigpio_pi = _pigpio_mod.pi() if _ON_RPI else None
+    _pigpio_pi = _pigpio_mod.pi() if _ON_RPI and __name__ == "__main__" else None
     _USE_PIGPIO = _ON_RPI and (_pigpio_pi is not None) and _pigpio_pi.connected
 except Exception:
     _pigpio_pi = None
@@ -195,7 +198,7 @@ MAX_MOTOR_PWM = 255
 # MDD10 PWM/DIR are controlled by Arduino, not Pi.
 PIN_SERVO = 18
 PIN_BUZZER = 16
-BUZZER_TYPE = "passive"  # passive, active-high, or active-low
+BUZZER_TYPE = "active-high"  # steady ON/OFF for the corrected active buzzer wiring
 BUZZER_HZ = 2500
 _buzzer_pwm = None
 PIN_LED = 21
@@ -300,9 +303,10 @@ _drive_shutdown = threading.Event()
 _drive_fault = None
 _main_heartbeat = 0.0
 DRIVE_POLL_S = 0.02
-MAIN_HEARTBEAT_LIMIT_S = 1.0  # GUI/main-loop deadline; not the Arduino watchdog
+MAIN_HEARTBEAT_LIMIT_S = 1.0  # AEB control-loop deadline; not the Arduino watchdog
 DISPLAY_INTERVAL_S = 0.33
 GUI_POLL_INTERVAL_S = 0.05
+GUI_HEARTBEAT_LIMIT_S = 3.0  # display process health, separate from the 1 s control deadline
 SHUTDOWN_STOP_TIMEOUT_S = 20.0
 COMPACT_W, COMPACT_H = 960, 540
 
@@ -890,7 +894,7 @@ class _VisionState:
 _vis = _VisionState()
 
 
-def _vision_worker():
+def _vision_worker(sample_queue=None):
     from analysis.webcam_distance_test import main as vision_main
     frame_count = 0
     t_start = time.perf_counter()
@@ -913,12 +917,18 @@ def _vision_worker():
         dist = _get_closest_live_distance(tracks)
         if not _vis.running:
             break
-        record("vision", distance_m=dist, track_count=len(tracks))
-
+        stamp = time.perf_counter()
+        if sample_queue is None:
+            record("vision", distance_m=dist, track_count=len(tracks))
+        else:
+            try:
+                sample_queue.put_nowait((stamp, dist, len(tracks)))
+            except queue.Full:
+                pass  # display-only data must never block a control process
         with _vis.lock:
             _vis.distance = dist
             _vis.frame = frame
-            _vis.updated = time.perf_counter()
+            _vis.updated = stamp
 
 
 # ============================================================
@@ -1290,6 +1300,84 @@ def _show(cam_frame, world_img):
         cv2.imshow("2D World", world_img)
 
 
+def _gui_process(snapshots, keys, vision_samples, beats, stop, use_vision):
+    """Display/YOLO only. No GPIO, serial, relay, or motor/servo commands."""
+    global _exit_requested
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        os.nice(5)  # give the independent control process scheduling preference
+    except OSError:
+        pass
+    cv2.setNumThreads(1)
+    vision = None
+    try:
+        cv2.namedWindow("AEB System", cv2.WINDOW_NORMAL)
+        cv2.setWindowProperty("AEB System", cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+        cv2.setMouseCallback("AEB System", _mouse_callback)
+        if use_vision:
+            vision = threading.Thread(target=_vision_worker, args=(vision_samples,), daemon=True)
+            vision.start()
+        last_render = 0.
+        rendered = False
+        while not stop.is_set() and not _exit_requested:
+            while True:
+                try:
+                    snapshot = snapshots.get_nowait()
+                except queue.Empty:
+                    break
+                _ds.update(snapshot)
+            now = time.perf_counter()
+            render_ms = 0.0
+            if now-last_render >= DISPLAY_INTERVAL_S:
+                render_start = time.perf_counter()
+                with _vis.lock:
+                    frame = _vis.frame
+                if frame is None:
+                    frame = np.zeros((480,640,3),np.uint8)
+                frame = _resize_letterbox(frame,550,310)
+                cv2.putText(frame, f"{_ds.get('mode', 'AEB')} {_ds.get('state', 'IDLE')} | Trial {_ds.get('trial', 0)}",
+                            (10,24),cv2.FONT_HERSHEY_SIMPLEX,.5,(255,255,255),1)
+                if _ds.get("state") == "INIT":
+                    label = "Virtual distance" if _ds.get("manual_distance") else "Tape reference"
+                    cv2.putText(frame,f"{label}: {_ds.get('reference') or '(enter value)'} m",
+                                (10,48),cv2.FONT_HERSHEY_SIMPLEX,.5,(255,255,255),1)
+                _show(frame,np.zeros((WORLD_HEIGHT,WORLD_WIDTH,3),np.uint8))
+                rendered = True
+                last_render = now
+                render_ms = (time.perf_counter()-render_start)*1000
+            poll_start = time.perf_counter()
+            key = cv2.waitKey(1)&255
+            poll_ms = (time.perf_counter()-poll_start)*1000
+            if key == ord("q") or _exit_requested:
+                break
+            if rendered and cv2.getWindowProperty("AEB System", cv2.WND_PROP_VISIBLE) < 1:
+                break
+            if key != 255:
+                try:
+                    keys.put_nowait((time.perf_counter(), key))
+                except queue.Full:
+                    break  # lost input must stop, not silently ignore an operator command
+            try:
+                beats.put_nowait((time.perf_counter(), render_ms, poll_ms))
+            except queue.Full:
+                pass
+            stop.wait(GUI_POLL_INTERVAL_S)
+    except Exception as exc:
+        print(f"[GUI] Display failed: {exc}", flush=True)
+    finally:
+        stop.set()  # notify control before potentially slow GUI teardown
+        _vis.running = False
+        try:
+            cv2.destroyAllWindows()
+        except cv2.error:
+            pass
+        if vision is not None:
+            vision.join(timeout=0.5)
+        # Do not wait indefinitely on queue feeder threads after the UI closes.
+        for channel in (keys, vision_samples, beats):
+            channel.cancel_join_thread()
+
+
 def _ms(s: float) -> float:
     return s * 1000.0
 
@@ -1572,9 +1660,12 @@ def main():
     completed_stop_pulses = None
     drive_thread = None
     last_display = 0.0
-    last_gui_poll = 0.0
-    gui_created = False
-    gui_rendered = False
+    gui_proc = None
+    gui_stop = None
+    gui_snapshots = gui_keys = gui_samples = gui_beats = None
+    gui_heartbeat = 0.0
+    live = None
+    vision_stamp = 0.0
     previous_loop = 0.0
     previous_render_ms = 0.0
     previous_gui_ms = 0.0
@@ -1602,19 +1693,36 @@ def main():
         set_relay_output(True)
         if not _arduino.connect(): raise RuntimeError("Arduino connection failed")
         print(f"[CONFIG] vision={'OFF' if args.no_vision else 'ON'} gui={'ON' if args.gui else 'OFF'}", flush=True)
-        record("diagnostic_config", vision_enabled=not args.no_vision, gui_enabled=args.gui, main_timeout_s=MAIN_HEARTBEAT_LIMIT_S, telemetry_timeout_s=STALE_S)
-        if not args.no_vision:
-            if args.manual_distance:
-                print("[VISION] YOLO display only; TTC uses manual initial distance and wheel pulses.", flush=True)
-            vision = threading.Thread(target=_vision_worker, daemon=True); vision.start()
-        else:
+        record("diagnostic_config", vision_enabled=not args.no_vision, gui_enabled=args.gui, main_timeout_s=MAIN_HEARTBEAT_LIMIT_S, telemetry_timeout_s=STALE_S, gui_process=args.gui, gui_timeout_s=GUI_HEARTBEAT_LIMIT_S if args.gui else None, buzzer_type=BUZZER_TYPE)
+        if not args.no_vision and args.manual_distance:
+            print("[VISION] YOLO display only; TTC uses manual initial distance and wheel pulses.", flush=True)
+        if args.no_vision:
             print("[VISION] Disabled. Manual-distance AEB available." if args.manual_distance else "[VISION] Disabled. BRAKE and PEDAL modes only.", flush=True)
         if args.gui:
-            cv2.namedWindow("AEB System", cv2.WINDOW_NORMAL)
-            gui_created = True
-            cv2.setWindowProperty("AEB System", cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
-            cv2.setMouseCallback("AEB System", _mouse_callback)
+            # Spawn, not fork: never inherit an open Arduino or pigpio connection.
+            ctx = mp.get_context("spawn")
+            gui_snapshots = ctx.Queue(maxsize=1)
+            gui_keys = ctx.Queue(maxsize=32)
+            gui_samples = ctx.Queue(maxsize=64)
+            gui_beats = ctx.Queue(maxsize=8)
+            gui_stop = ctx.Event()
+            gui_proc = ctx.Process(target=_gui_process, name="aeb-display",
+                args=(gui_snapshots, gui_keys, gui_samples, gui_beats, gui_stop, not args.no_vision),
+                daemon=True)
+            # Limit numerical-library worker fanout in the child, leaving CPU for control.
+            thread_env = {name: os.environ.get(name) for name in
+                          ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")}
+            try:
+                for name in thread_env: os.environ[name] = "1"
+                gui_proc.start()
+            finally:
+                for name, old in thread_env.items():
+                    if old is None: os.environ.pop(name, None)
+                    else: os.environ[name] = old
+            print("[GUI] Independent display/YOLO process started.", flush=True)
         else:
+            if not args.no_vision:
+                vision = threading.Thread(target=_vision_worker, daemon=True); vision.start()
             terminal_state=termios.tcgetattr(sys.stdin.fileno())
             tty.setcbreak(sys.stdin.fileno())
             print("Terminal mode: v speed, m mode, b strength, i start, r reset, SPACE stop, q quit. Type distance in INIT.", flush=True)
@@ -1663,23 +1771,42 @@ def main():
                     if held >= 0.05:
                         actions.append(("speed","start","reset")[i] if held<2 else ("strength","start","mode")[i])
             gui_start=time.perf_counter()
+            key = 255
             if args.gui:
-                key = 255
-                if now-last_gui_poll >= GUI_POLL_INTERVAL_S:
-                    last_gui_poll = now
-                    try:
-                        key = cv2.waitKey(1)&255
-                        if gui_rendered and cv2.getWindowProperty("AEB System", cv2.WND_PROP_VISIBLE) < 1:
-                            print("[GUI] Window closed; shutting down.", flush=True)
-                            break
-                    except cv2.error as exc:
-                        print(f"[GUI] Window unavailable: {exc}; shutting down.", flush=True)
-                        break
+                if gui_stop.is_set() or not gui_proc.is_alive():
+                    print("[GUI] Display closed; shutting down.", flush=True)
+                    break
+                for _ in range(8):
+                    try: gui_heartbeat, render_ms, poll_ms = gui_beats.get_nowait()
+                    except queue.Empty: break
+                    record("gui_timing", sample_time_s=gui_heartbeat-_rec.start,
+                           render_ms=render_ms, gui_poll_ms=poll_ms)
+                if active and (not gui_heartbeat or now-gui_heartbeat > GUI_HEARTBEAT_LIMIT_S):
+                    abort("Display process unresponsive; operator interface unavailable")
+                    break
+                try:
+                    key_stamp, key = gui_keys.get_nowait()
+                    if key != 32 and time.perf_counter()-key_stamp > 0.5:
+                        key = 255  # never act on a delayed START/reset/speed key
+                except queue.Empty: pass
+                for _ in range(64):
+                    try: stamp, live, track_count = gui_samples.get_nowait()
+                    except queue.Empty: break
+                    vision_stamp = stamp
+                    # Record acquisition time, not when IPC happened to be drained.
+                    _rec.q.put(("vision", {"time_s":stamp-_rec.start, "trial":_trial,
+                                           "distance_m":live, "track_count":track_count}))
+                vision_age = max(0., time.perf_counter()-vision_stamp)
+                if not gui_heartbeat or now-gui_heartbeat > GUI_HEARTBEAT_LIMIT_S:
+                    actions = [a for a in actions if a != "start"]
+                    if key == ord("i"): key = 255
+                    message = "Waiting for responsive dashboard"
             else:
-                key = 255
                 if select.select([sys.stdin], [], [], 0)[0]:
                     ch = sys.stdin.read(1)
                     if ch: key=ord(ch)
+                with _vis.lock:
+                    live, vision_age = _vis.distance, now-_vis.updated
             previous_gui_ms=(time.perf_counter()-gui_start)*1000
             if key == ord('q') or _exit_requested: break
             keys = {ord('v'):"speed",ord('b'):"strength",ord('i'):"start",ord('r'):"reset",ord('m'):"mode",32:"abort"}
@@ -1687,8 +1814,6 @@ def main():
             if state == "INIT":
                 if key in map(ord,"0123456789."): reference += chr(key)
                 elif key in (8,127): reference = reference[:-1]
-            with _vis.lock:
-                frame, live, vision_age = _vis.frame, _vis.distance, now-_vis.updated
             if active and not fresh: abort(telemetry_issue or "Telemetry unavailable")
             if active and state == "SPINUP" and now-_rpm_started>SPINUP_LIMIT_S:
                 abort("Spinup time limit; operator trigger not received")
@@ -1840,34 +1965,23 @@ def main():
             if active and trigger_t is not None and now-trigger_t>20.0: abort("Wheel failed to stop within observation limit")
             if active and now-_rpm_started>60.0: abort("Trial time limit")
             if state=="FAULT": cancel_relay_cut()
-            # RPM control runs in drive_worker; main owns AEB decisions and display.
+            # RPM control runs in drive_worker; the main loop owns AEB decisions only.
             if state!=last_state: event("STATE",state); last_state=state
             record("control", mode=mode,state=state,target_mps=target, sample_time_s=ir[0]-_rec.start if ir else None, scenario_travel_m=(ir[3]-origin_pulses)*WHEEL_CIRCUMFERENCE_M/IR_PPR if ir and origin_pulses is not None else None,ir_speed_mps=speed if fresh else None,raw_wheel_speed_mps=ir[2] if fresh else None,ir_pulses=ir[3] if ir else None,wheel_rpm=_enc_rpm_smoothed,controller_phase=_rpm_phase,pwm_last_sent=_arduino.last_pwm,servo_us=_last_servo_pulse_us,relay_cut_command=_relay_command,camera_distance_m=live,vision_age_s=vision_age,virtual_distance_m=remaining,ttc_s=ttc if math.isfinite(ttc) else None,pedal_percent=pedal_percent,pedal_pressed=manual_override,pedal_valid=_pedal_valid,telemetry_valid=fresh,telemetry_issue=telemetry_issue or "",stable=stable,collision=collision)
             times.append(now-_rec.start); speeds.append(speed if fresh else 0.0)
             times=times[-1000:]; speeds=speeds[-1000:]
             _ds.update(manual_distance=args.manual_distance, display_camera_distance=live if vision_age<=1.0 else None)
             _ds.update(state=state,heading=f"{mode} | {strength if mode=='BRAKE' else 'AUTO'} | {message}"[:75],current_speed=speed if fresh else 0,manual_speed_mps=target,virtual_distance=remaining,ttc=ttc,brake_on=(_last_servo_pulse_us is not None and _last_servo_pulse_us > SERVO_AEB_RELEASE_US) or manual_override,warning_on=bool(_warning_command),brake_level=0 if _last_servo_pulse_us is None else min(1,max(0,(_last_servo_pulse_us-SERVO_AEB_RELEASE_US)/(SERVO_AEB_FULL_US-SERVO_AEB_RELEASE_US))),manual_override=manual_override,pedal_percent=pedal_percent,time_log=times,speed_log=speeds,locked_initial_distance=initial,robot_z=initial-remaining if initial is not None and remaining is not None else 0)
-            if not args.gui and now-last_terminal_status>=1.0:
+            if now-last_terminal_status>=1.0:
                 print(f"[STATUS] {mode} {state} trial={_trial} brake={strength if mode=='BRAKE' else ('MANUAL' if mode=='PEDAL' else 'AUTO')} servo={_last_servo_pulse_us}us target={target*3.6:.1f}km/h RPM={_enc_rpm_smoothed:.1f} PWM={_arduino.last_pwm} pulses={ir[3] if ir else None} pedal={pedal_percent:.1f}% relay_cut={_relay_command} reference={reference} camera={live} | {message}", flush=True)
                 last_terminal_status=now
             if args.gui and now-last_display >= DISPLAY_INTERVAL_S:
-                render_start=time.perf_counter()
-                if frame is None: frame=np.zeros((480,640,3),np.uint8)
-                # Resize before drawing overlays; avoid copying the full camera frame each loop.
-                frame=_resize_letterbox(frame,550,310)
-                cv2.putText(frame,f"{mode} {state} | Trial {_trial}",(10,24),cv2.FONT_HERSHEY_SIMPLEX,.5,(255,255,255),1)
-                if state=="INIT": cv2.putText(frame,f"{'Virtual distance' if args.manual_distance else 'Tape reference'}: {reference or '(enter value)'} m",(10,48),cv2.FONT_HERSHEY_SIMPLEX,.5,(255,255,255),1)
-                if _exit_requested:
-                    break
+                # Never wait for a display frame. If UI is busy, skip a snapshot.
+                _ds.update(mode=mode, trial=_trial, reference=reference)
                 try:
-                    if gui_rendered and cv2.getWindowProperty("AEB System", cv2.WND_PROP_VISIBLE) < 1:
-                        break
-                    _show(frame,np.zeros((WORLD_HEIGHT,WORLD_WIDTH,3),np.uint8))
-                    gui_rendered = True
-                except cv2.error as exc:
-                    print(f"[GUI] Display closed or failed: {exc}", flush=True)
-                    break
-                previous_render_ms=(time.perf_counter()-render_start)*1000
+                    gui_snapshots.put_nowait(dict(_ds, time_log=list(times), speed_log=list(speeds)))
+                except queue.Full:
+                    pass
                 last_display=now
             time.sleep(.01)
     except KeyboardInterrupt:
@@ -1886,12 +2000,21 @@ def main():
             event("ABORT", "Program exit")
         if drive_thread is not None:
             drive_thread.join(timeout=2.0)
-        # Close the GUI before stationary verification or plot generation.
-        if gui_created:
-            try:
-                cv2.destroyAllWindows()
-            except cv2.error as exc:
-                print(f"[GUI] Cleanup: {exc}", flush=True)
+        # Stop UI only after cutting propulsion. Never wait indefinitely for Qt/YOLO.
+        if gui_stop is not None:
+            gui_stop.set()
+        if gui_proc is not None and gui_proc.pid is not None:
+            gui_proc.join(timeout=1.5)
+            if gui_proc.is_alive():
+                gui_proc.terminate()
+                gui_proc.join(timeout=1.0)
+            if gui_proc.is_alive():
+                gui_proc.kill()
+                gui_proc.join(timeout=1.0)
+        for channel in (gui_snapshots, gui_keys, gui_samples, gui_beats):
+            if channel is not None:
+                channel.cancel_join_thread()
+                channel.close()
         if terminal_state is not None:
             termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, terminal_state)
         if setup_done:
