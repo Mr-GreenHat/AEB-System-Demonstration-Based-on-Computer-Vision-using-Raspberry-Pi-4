@@ -24,7 +24,7 @@ TAKEOVER_RATIO=0.80
 STARTUP_TIMEOUT=20.0
 ARM_TIMEOUT=10.0  # max energized idle time before start
 TAKEOVER_SAMPLES=3
-OVERSPEED_RATIO=1.15
+TEST_SPEED_CEILING_KMH=20.0  # fixed 10 km/h tuning-test ceiling; independent of target
 PWM_RISE_PER_SECOND=30.0
 BAUD=115200
 PIN_RELAY=26
@@ -93,6 +93,7 @@ def main():
         parser.error("Gains must be finite and nonnegative; Ki must be positive for bumpless transfer.")
     args.output.mkdir(parents=True, exist_ok=True)
     print(f"Target={TARGET_RPM} RPM; Kp={KP}, Ki={KI}, Kd={KD}; test={TEST_SECONDS}s; startup={SOFT_START_PWM_RATE} PWM/s; takeover={TAKEOVER_RATIO*100:.0f}%; PWM rise={PWM_RISE_PER_SECOND}/s")
+    print(f"Test ceiling={TEST_SPEED_CEILING_KMH:g} km/h; absolute limit={ABSOLUTE_LIMIT_KMH:g} km/h")
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -231,9 +232,9 @@ def main():
                 if active:
                     clicks=count-baseline
                     error=TARGET_RPM-filtered_rpm
-                    if filtered_rpm>OVERSPEED_RATIO*TARGET_RPM:
+                    if filtered_rpm*WHEEL_CIRCUMFERENCE_M/60*3.6>TEST_SPEED_CEILING_KMH:
                         rows.append((last_rx-start,clicks,raw_rpm,filtered_rpm,TARGET_RPM,error,pwm,1,p_term,i_term,d_term,"FAULT"))
-                        raise RuntimeError("Overspeed")
+                        raise RuntimeError(f"Test speed ceiling exceeded: {filtered_rpm*WHEEL_CIRCUMFERENCE_M/60*3.6:.2f} km/h")
                     command_dt=max(0.0,min(REPORT_SECONDS,last_rx-last_send))
                     if phase=="SOFT_START":
                         if last_rx-start>=STARTUP_TIMEOUT: raise RuntimeError("Startup timeout: takeover speed not reached")
@@ -303,7 +304,7 @@ def main():
             within=100*sum(in_band(r) for r in closed)/len(closed) if closed else None
             gaps=[b[0]-a[0] for a,b in zip(closed,closed[1:])]
             summary=dict(kp=KP,ki=KI,kd=KD,target_rpm=TARGET_RPM,stop_reason=reason,
-                completed=reason=="recording complete",powered_samples=len(powered),closed_loop_samples=len(closed),
+                test_speed_ceiling_kmh=TEST_SPEED_CEILING_KMH,absolute_speed_limit_kmh=ABSOLUTE_LIMIT_KMH,completed=reason=="recording complete",powered_samples=len(powered),closed_loop_samples=len(closed),
                 takeover_s=takeover_time,rise_90pct_s=rise,first_target_s=first_target,
                 peak_filtered_rpm=peak,peak_raw_rpm=max((r[2] for r in powered),default=None),
                 overshoot_pct=overshoot,settling_5pct_s=settle,mean_abs_error_rpm=mae,
