@@ -2065,7 +2065,7 @@ def main():
                                     set_warning_output(False)
                                     print("[SHUTDOWN] Released to 500 us; PWM remains active.", flush=True)
                                     break
-                            else:
+                            else:#
                                 zero_start = None
                             last_pulses = sample[3]
                             last_sample = sample[0]
